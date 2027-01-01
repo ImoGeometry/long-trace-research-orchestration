@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -1150,6 +1151,794 @@ class TestLtroEndToEnd(unittest.TestCase):
             (installed_dir / "prompts" / "00-center.md").read_text(encoding="utf-8"),
             (REPO_ROOT / "prompts" / "00-center.md").read_text(encoding="utf-8"),
         )
+        self.assertTrue((REPO_ROOT / "LICENSE").is_file())
+        self.assertTrue((installed_dir / "LICENSE").is_file())
+
+    def test_schema_subcommand_and_downgrade_t_preconditions(self) -> None:
+        # Schema list, all, individual schemas & examples
+        lst = run_cli(LTRO, "schema", "list", "--json")
+        self.assertEqual(lst.returncode, 0, lst.stderr)
+        names = set(json.loads(lst.stdout).keys())
+        self.assertEqual(
+            names,
+            {"t-diagnostics", "t-blocking", "e-blocking", "f-claims", "f-rubrics", "f-claims-audit"},
+        )
+        for name in names:
+            sc = run_cli(LTRO, "schema", name)
+            self.assertEqual(sc.returncode, 0, sc.stderr)
+            parsed = json.loads(sc.stdout)
+            self.assertIn("schema", parsed)
+            self.assertIn("example", parsed)
+            ex = run_cli(LTRO, "schema", name, "--example")
+            self.assertEqual(ex.returncode, 0, ex.stderr)
+            json.loads(ex.stdout)
+
+        # Uninitialized project status MUST NOT create `.ltro/`
+        empty_dir = Path(self._tmp.name) / "uninit"
+        empty_dir.mkdir()
+        st_bad = run_cli(LTRO, "status", "--project", str(empty_dir))
+        self.assertNotEqual(st_bad.returncode, 0)
+        self.assertFalse((empty_dir / ".ltro").exists())
+
+        # downgrade-t preconditions: reject on ACCEPTED, active dispatch, and already-downgraded!
+        d_acc = run_cli(
+            LTRO,
+            "dispatch",
+            "--project",
+            str(self.proj),
+            "--node",
+            "gate-t",
+            "--intent",
+            "explore",
+            "--target-id",
+            "th-accepted",
+            "--question-scope",
+            "Review th-accepted",
+        )
+        self.assertEqual(d_acc.returncode, 0, d_acc.stderr)
+        t_acc = self._extract_task_id(d_acc.stdout)
+        diag_ex = run_cli(LTRO, "schema", "t-diagnostics", "--example").stdout
+        diag_path = self.proj / "diag_ex.json"
+        diag_path.write_text(diag_ex, encoding="utf-8")
+        self.assertEqual(
+            run_cli(
+                LTRO,
+                "record-t",
+                "--project",
+                str(self.proj),
+                "--task",
+                t_acc,
+                "--target-id",
+                "th-accepted",
+                "--verdict",
+                "ACCEPT",
+                "--diagnostics-json",
+                str(diag_path),
+            ).returncode,
+            0,
+        )
+        dg_acc = run_cli(
+            LTRO,
+            "downgrade-t",
+            "--project",
+            str(self.proj),
+            "--target-id",
+            "th-accepted",
+            "--action",
+            "empirical_trial",
+            "--reason",
+            "Should fail on ACCEPTED",
+        )
+        self.assertNotEqual(dg_acc.returncode, 0)
+        self.assertIn("ACCEPTED", dg_acc.stderr)
+
+        # Reject downgrade while active re-review dispatch is still IN_PROGRESS
+        d_rej = run_cli(
+            LTRO,
+            "dispatch",
+            "--project",
+            str(self.proj),
+            "--node",
+            "gate-t",
+            "--intent",
+            "explore",
+            "--target-id",
+            "th-open",
+            "--question-scope",
+            "Review th-open",
+        )
+        t_rej = self._extract_task_id(d_rej.stdout)
+        blk_path = self.proj / "blk_ex.json"
+        blk_path.write_text(run_cli(LTRO, "schema", "t-blocking", "--example").stdout, encoding="utf-8")
+        self.assertEqual(
+            run_cli(
+                LTRO,
+                "record-t",
+                "--project",
+                str(self.proj),
+                "--task",
+                t_rej,
+                "--target-id",
+                "th-open",
+                "--verdict",
+                "REJECT",
+                "--diagnostics-json",
+                str(diag_path),
+                "--blocking-json",
+                str(blk_path),
+            ).returncode,
+            0,
+        )
+        d_rr = run_cli(
+            LTRO,
+            "dispatch",
+            "--project",
+            str(self.proj),
+            "--node",
+            "gate-t",
+            "--intent",
+            "explore",
+            "--target-id",
+            "th-open",
+            "--question-scope",
+            "Round 1 re-review",
+        )
+        self.assertEqual(d_rr.returncode, 0, d_rr.stderr)
+        t_rr = self._extract_task_id(d_rr.stdout)
+        dg_active = run_cli(
+            LTRO,
+            "downgrade-t",
+            "--project",
+            str(self.proj),
+            "--target-id",
+            "th-open",
+            "--action",
+            "archive_pivot",
+            "--reason",
+            "Should fail while active dispatch exists",
+        )
+        self.assertNotEqual(dg_active.returncode, 0)
+        self.assertIn("still `IN_PROGRESS`", dg_active.stderr)
+
+        # Once round 1 REJECT is collected, downgrade succeeds once and fails on repeat
+        self.assertEqual(
+            run_cli(
+                LTRO,
+                "record-t",
+                "--project",
+                str(self.proj),
+                "--task",
+                t_rr,
+                "--target-id",
+                "th-open",
+                "--verdict",
+                "REJECT",
+                "--diagnostics-json",
+                str(diag_path),
+                "--blocking-json",
+                str(blk_path),
+            ).returncode,
+            0,
+        )
+        self.assertEqual(
+            run_cli(
+                LTRO,
+                "downgrade-t",
+                "--project",
+                str(self.proj),
+                "--target-id",
+                "th-open",
+                "--action",
+                "archive_pivot",
+                "--reason",
+                "Pivot to simpler formula",
+            ).returncode,
+            0,
+        )
+        dg_dup = run_cli(
+            LTRO,
+            "downgrade-t",
+            "--project",
+            str(self.proj),
+            "--target-id",
+            "th-open",
+            "--action",
+            "empirical_trial",
+            "--reason",
+            "Should fail on already archived",
+        )
+        self.assertNotEqual(dg_dup.returncode, 0)
+        self.assertIn("ARCHIVED_PIVOT", dg_dup.stderr)
+
+    def test_freeze_f_sha256_integrity_and_record_f_artifact_existence(self) -> None:
+        # Setup FULL_E -> sealed holdout run -> freeze-f
+        de = run_cli(
+            LTRO,
+            "dispatch",
+            "--project",
+            str(self.proj),
+            "--node",
+            "gate-e",
+            "--intent",
+            "final-gate",
+            "--target-id",
+            "sha-v1",
+            "--e-level",
+            "FULL_E",
+            "--e-slice",
+            "full",
+            "--code-paths",
+            str(self.code_file),
+            "--config-file",
+            str(self.cfg_seed1),
+            "--question-scope",
+            "FULL_E before freeze",
+        )
+        te = self._extract_task_id(de.stdout)
+        self.assertEqual(
+            run_cli(
+                LTRO,
+                "record-e",
+                "--project",
+                str(self.proj),
+                "--task",
+                te,
+                "--target-id",
+                "sha-v1",
+                "--level",
+                "FULL_E",
+                "--verdict",
+                "ACCEPT",
+                "--code-paths",
+                str(self.code_file),
+                "--config-file",
+                str(self.cfg_seed1),
+                "--data-ref",
+                "confirm-1",
+                "--eval-ref",
+                "official-eval-v1",
+                "--slice",
+                "full",
+                "--evidence",
+                "Passed",
+            ).returncode,
+            0,
+        )
+        drun = run_cli(
+            LTRO,
+            "dispatch",
+            "--project",
+            str(self.proj),
+            "--node",
+            "experiment",
+            "--intent",
+            "final-gate",
+            "--e-accept-id",
+            "E-0001",
+            "--holdout-split",
+            "confirm-1",
+            "--code-paths",
+            str(self.code_file),
+            "--config-file",
+            str(self.cfg_seed1),
+            "--data-ref",
+            "confirm-1",
+            "--eval-ref",
+            "official-eval-v1",
+            "--question-scope",
+            "Run frozen Benchmark",
+        )
+        trun = self._extract_task_id(drun.stdout)
+        sealed_raw = self.proj / "sealed-holdout" / "confirm1_raw.json"
+        write_json(sealed_raw, {"recall": 0.90})
+        self.assertEqual(
+            run_cli(
+                LTRO,
+                "record-run",
+                "--project",
+                str(self.proj),
+                "--task",
+                trun,
+                "--run-id",
+                "BENCH-SHA",
+                "--status",
+                "COMPLETED",
+                "--sealed-output",
+                str(sealed_raw),
+            ).returncode,
+            0,
+        )
+        claims_file = write_json(
+            self.proj / "claims_sha.json",
+            [{"claim": "Improves recall @ 1% FPR", "claim_type": "effectiveness"}],
+        )
+
+        # Regression 1: --config-ref NONE, unverified cfg_lr.json, empty --config-ref "", and null claim MUST all fail!
+        for bad_cfg, expected_err in (
+            ("NONE", "forbidden"),
+            ("cfg_lr.json", "does not match `FULL_E`"),
+            ("", "must be non-empty"),
+        ):
+            r_bad = run_cli(
+                LTRO,
+                "freeze-f",
+                "--project",
+                str(self.proj),
+                "--freeze-id",
+                "FRZ-BAD-CFG",
+                "--candidate-ref",
+                "sha-v1",
+                "--claims-json",
+                claims_file,
+                "--config-ref",
+                bad_cfg,
+                "--e-accept-id",
+                "E-0001",
+                "--benchmark-run-id",
+                "BENCH-SHA",
+                "--holdout-split",
+                "confirm-1",
+            )
+            self.assertNotEqual(r_bad.returncode, 0, f"Expected failure for config_ref={bad_cfg!r}")
+            self.assertIn(expected_err, r_bad.stderr)
+
+        null_claims = write_json(self.proj / "claims_null.json", [{"claim": None, "claim_type": "effectiveness"}])
+        r_null = run_cli(
+            LTRO,
+            "freeze-f",
+            "--project",
+            str(self.proj),
+            "--freeze-id",
+            "FRZ-NULL",
+            "--candidate-ref",
+            "sha-v1",
+            "--claims-json",
+            null_claims,
+            "--config-ref",
+            "cfg_s1.json",
+            "--e-accept-id",
+            "E-0001",
+            "--benchmark-run-id",
+            "BENCH-SHA",
+            "--holdout-split",
+            "confirm-1",
+        )
+        self.assertNotEqual(r_null.returncode, 0)
+        self.assertIn("non-empty string", r_null.stderr)
+
+        # On-disk candidate artifact file gets hashed & guarded too
+        cand_ckpt = self.proj / "cand.bin"
+        cand_ckpt.write_bytes(b"weights-v1")
+        mech_claims = write_json(
+            self.proj / "claims_mech_sha.json",
+            [
+                {"claim": "Improves recall @ 1% FPR", "claim_type": "effectiveness"},
+                {"claim": "Driven by norm invariance", "claim_type": "mechanistic_attribution"},
+            ],
+        )
+        frz = run_cli(
+            LTRO,
+            "freeze-f",
+            "--project",
+            str(self.proj),
+            "--freeze-id",
+            "FRZ-SHA",
+            "--candidate-ref",
+            "cand.bin",
+            "--claims-json",
+            mech_claims,
+            "--config-ref",
+            "cfg_s1.json",
+            "--seeds",
+            "42,999",
+            "--selection-rules",
+            "best-dev-recall",
+            "--e-accept-id",
+            "E-0001",
+            "--benchmark-run-id",
+            "BENCH-SHA",
+            "--holdout-split",
+            "confirm-1",
+        )
+        self.assertEqual(frz.returncode, 0, frz.stderr)
+        manifest = json.loads((self.proj / "gates" / "f" / "FRZ-SHA-freeze.json").read_text(encoding="utf-8"))
+        self.assertIn("frozen_hashes", manifest)
+        for k in (
+            "benchmark_artifact_sha256",
+            "rubrics_sha256",
+            "config_sha256",
+            "e_config_sha256",
+            "candidate_artifact_sha256",
+            "code_files_sha256",
+            "claims_sha256",
+        ):
+            self.assertTrue(manifest["frozen_hashes"][k] and manifest["frozen_hashes"][k] != "NONE")
+
+        # Mutating frozen candidate file or config_ref AFTER freeze-f MUST block `dispatch --node gate-f`!
+        cand_ckpt.write_bytes(b"weights-tampered")
+        bad_cand_df = run_cli(
+            LTRO,
+            "dispatch",
+            "--project",
+            str(self.proj),
+            "--node",
+            "gate-f",
+            "--intent",
+            "final-gate",
+            "--freeze-id",
+            "FRZ-SHA",
+            "--question-scope",
+            "Should fail on tampered candidate",
+        )
+        self.assertNotEqual(bad_cand_df.returncode, 0)
+        self.assertIn("SHA-256 mismatch", bad_cand_df.stderr)
+        cand_ckpt.write_bytes(b"weights-v1")
+
+        orig_cfg = self.cfg_seed1.read_text(encoding="utf-8")
+        self.cfg_seed1.write_text('{"lr": 0.999, "seed": 42}\n', encoding="utf-8")
+        bad_df = run_cli(
+            LTRO,
+            "dispatch",
+            "--project",
+            str(self.proj),
+            "--node",
+            "gate-f",
+            "--intent",
+            "final-gate",
+            "--freeze-id",
+            "FRZ-SHA",
+            "--question-scope",
+            "Should fail on tampered config",
+        )
+        self.assertNotEqual(bad_df.returncode, 0)
+        self.assertIn("SHA-256 mismatch", bad_df.stderr)
+        self.cfg_seed1.write_text(orig_cfg, encoding="utf-8")
+
+        # Clean dispatch succeeds; now verify record-f blocks nonexistent artifact_path on PASS
+        # AND blocks non-boolean "false" string for rival_distinguished!
+        df = run_cli(
+            LTRO,
+            "dispatch",
+            "--project",
+            str(self.proj),
+            "--node",
+            "gate-f",
+            "--intent",
+            "final-gate",
+            "--freeze-id",
+            "FRZ-SHA",
+            "--question-scope",
+            "Audit FRZ-SHA",
+        )
+        self.assertEqual(df.returncode, 0, df.stderr)
+        tf = self._extract_task_id(df.stdout)
+        sealed_items = self.proj / "sealed-holdout" / "sha_items.json"
+        write_json(sealed_items, {"items": [1]})
+        real_rubrics = write_json(
+            self.proj / "r_real.json",
+            [{"rubric": "R1", "criterion": "+5pp", "evidence": "+9pp", "artifact_path": "sealed-holdout/confirm1_raw.json", "grade": "PASS"}],
+        )
+        str_rival_audit = write_json(
+            self.proj / "ca_str_rival.json",
+            [
+                {"claim": "Improves recall @ 1% FPR", "claim_type": "effectiveness", "evidence_type_matched": True, "supported": True},
+                {"claim": "Driven by norm invariance", "claim_type": "mechanistic_attribution", "evidence_type_matched": True, "supported": True, "rival_distinguished": "false"},
+            ],
+        )
+        str_rival_res = run_cli(
+            LTRO,
+            "record-f",
+            "--project",
+            str(self.proj),
+            "--task",
+            tf,
+            "--freeze-id",
+            "FRZ-SHA",
+            "--verdict",
+            "ACCEPT",
+            "--rubrics-json",
+            real_rubrics,
+            "--claims-audit-json",
+            str_rival_audit,
+            "--rationale",
+            "String 'false' must be rejected",
+            "--sealed-details-path",
+            str(sealed_items),
+        )
+        self.assertNotEqual(str_rival_res.returncode, 0)
+        self.assertIn("must be a boolean", str_rival_res.stderr)
+
+        claims_audit_rej = write_json(
+            self.proj / "ca_sha_rej.json",
+            [
+                {"claim": "Improves recall @ 1% FPR", "claim_type": "effectiveness", "evidence_type_matched": True, "supported": True},
+                {"claim": "Driven by norm invariance", "claim_type": "mechanistic_attribution", "evidence_type_matched": False, "supported": False, "rival_distinguished": False},
+            ],
+        )
+        ghost_rubrics = write_json(
+            self.proj / "r_ghost.json",
+            [{"rubric": "R1", "criterion": "+5pp", "evidence": "+9pp", "artifact_path": "sealed-holdout/does_not_exist.json", "grade": "PASS"}],
+        )
+        ghost_res = run_cli(
+            LTRO,
+            "record-f",
+            "--project",
+            str(self.proj),
+            "--task",
+            tf,
+            "--freeze-id",
+            "FRZ-SHA",
+            "--verdict",
+            "REJECT",
+            "--rubrics-json",
+            ghost_rubrics,
+            "--claims-audit-json",
+            claims_audit_rej,
+            "--rationale",
+            "Ghost path should fail",
+            "--sealed-details-path",
+            str(sealed_items),
+        )
+        self.assertNotEqual(ghost_res.returncode, 0)
+        self.assertIn("does not exist on disk", ghost_res.stderr)
+
+        # Record valid REJECT on FRZ-SHA -> confirm-1 becomes SEALED_REJECTED
+        self.assertEqual(
+            run_cli(
+                LTRO,
+                "record-f",
+                "--project",
+                str(self.proj),
+                "--task",
+                tf,
+                "--freeze-id",
+                "FRZ-SHA",
+                "--verdict",
+                "REJECT",
+                "--rubrics-json",
+                real_rubrics,
+                "--claims-audit-json",
+                claims_audit_rej,
+                "--rationale",
+                "Mechanistic claim unsupported; narrow to effectiveness",
+                "--sealed-details-path",
+                str(sealed_items),
+            ).returncode,
+            0,
+        )
+
+        # Regression 2: On SEALED_REJECTED, mutating RESEARCH_BRIEF.md in place OR changing --seeds MUST block re-freeze!
+        brief_p = self.proj / "RESEARCH_BRIEF.md"
+        orig_brief = brief_p.read_text(encoding="utf-8")
+        brief_p.write_text(orig_brief + "\n<!-- weakened threshold -->\n", encoding="utf-8")
+        bad_brief_refreeze = run_cli(
+            LTRO,
+            "freeze-f",
+            "--project",
+            str(self.proj),
+            "--freeze-id",
+            "FRZ-SHA-2",
+            "--candidate-ref",
+            "cand.bin",
+            "--claims-json",
+            claims_file,
+            "--config-ref",
+            "cfg_s1.json",
+            "--seeds",
+            "42,999",
+            "--selection-rules",
+            "best-dev-recall",
+            "--e-accept-id",
+            "E-0001",
+            "--benchmark-run-id",
+            "BENCH-SHA",
+            "--holdout-split",
+            "confirm-1",
+        )
+        self.assertNotEqual(bad_brief_refreeze.returncode, 0)
+        self.assertIn("Prior rejected freeze failed integrity check", bad_brief_refreeze.stderr)
+        brief_p.write_text(orig_brief, encoding="utf-8")
+
+        bad_seeds_refreeze = run_cli(
+            LTRO,
+            "freeze-f",
+            "--project",
+            str(self.proj),
+            "--freeze-id",
+            "FRZ-SHA-2",
+            "--candidate-ref",
+            "cand.bin",
+            "--claims-json",
+            claims_file,
+            "--config-ref",
+            "cfg_s1.json",
+            "--seeds",
+            "42",
+            "--selection-rules",
+            "best-dev-recall",
+            "--e-accept-id",
+            "E-0001",
+            "--benchmark-run-id",
+            "BENCH-SHA",
+            "--holdout-split",
+            "confirm-1",
+        )
+        self.assertNotEqual(bad_seeds_refreeze.returncode, 0)
+        self.assertIn("ONLY to narrow claims", bad_seeds_refreeze.stderr)
+
+        # Clean narrowed re-freeze succeeds and passes Gate F ACCEPT; tampering sealed_raw AFTER ACCEPT blocks `close`!
+        self.assertEqual(
+            run_cli(
+                LTRO,
+                "freeze-f",
+                "--project",
+                str(self.proj),
+                "--freeze-id",
+                "FRZ-SHA-2",
+                "--candidate-ref",
+                "cand.bin",
+                "--claims-json",
+                claims_file,
+                "--config-ref",
+                "cfg_s1.json",
+                "--seeds",
+                "42,999",
+                "--selection-rules",
+                "best-dev-recall",
+                "--e-accept-id",
+                "E-0001",
+                "--benchmark-run-id",
+                "BENCH-SHA",
+                "--holdout-split",
+                "confirm-1",
+            ).returncode,
+            0,
+        )
+        df2 = run_cli(
+            LTRO,
+            "dispatch",
+            "--project",
+            str(self.proj),
+            "--node",
+            "gate-f",
+            "--intent",
+            "final-gate",
+            "--freeze-id",
+            "FRZ-SHA-2",
+            "--question-scope",
+            "Audit narrowed FRZ-SHA-2",
+        )
+        self.assertEqual(df2.returncode, 0, df2.stderr)
+        tf2 = self._extract_task_id(df2.stdout)
+        claims_audit_ok = write_json(
+            self.proj / "ca_sha_ok.json",
+            [{"claim": "Improves recall @ 1% FPR", "claim_type": "effectiveness", "evidence_type_matched": True, "supported": True}],
+        )
+        ok_rf = run_cli(
+            LTRO,
+            "record-f",
+            "--project",
+            str(self.proj),
+            "--task",
+            tf2,
+            "--freeze-id",
+            "FRZ-SHA-2",
+            "--verdict",
+            "ACCEPT",
+            "--rubrics-json",
+            real_rubrics,
+            "--claims-audit-json",
+            claims_audit_ok,
+            "--rationale",
+            "Verified on disk",
+            "--sealed-details-path",
+            str(sealed_items),
+        )
+        self.assertEqual(ok_rf.returncode, 0, ok_rf.stderr)
+
+        # Regression 3: fail-closed when required freeze hash field is cleared in ledger
+        lp = self.proj / ".ltro" / "ledger.json"
+        orig_ledger = lp.read_text(encoding="utf-8")
+        tampered_ledger = json.loads(orig_ledger)
+        tampered_ledger["freezes"]["FRZ-SHA-2"]["frozen_hashes"]["code_files_sha256"] = {}
+        lp.write_text(json.dumps(tampered_ledger), encoding="utf-8")
+        fail_closed = run_cli(
+            LTRO,
+            "close",
+            "--project",
+            str(self.proj),
+            "--mode",
+            "delivered",
+            "--gate-f-id",
+            "GF-0002",
+            "--reason",
+            "Should fail closed on empty code_files_sha256",
+        )
+        self.assertNotEqual(fail_closed.returncode, 0)
+        self.assertIn("code_files_sha256", fail_closed.stderr)
+        lp.write_text(orig_ledger, encoding="utf-8")
+
+        write_json(sealed_raw, {"recall": 0.10})
+        bad_close = run_cli(
+            LTRO,
+            "close",
+            "--project",
+            str(self.proj),
+            "--mode",
+            "delivered",
+            "--gate-f-id",
+            "GF-0002",
+            "--reason",
+            "Should fail after post-freeze tamper",
+        )
+        self.assertNotEqual(bad_close.returncode, 0)
+        self.assertIn("SHA-256 mismatch", bad_close.stderr)
+
+    def test_concurrent_multiprocess_ledger_and_findings_safety(self) -> None:
+        # Fire 8 concurrent append-finding + 6 concurrent explore dispatches against the same project
+        def do_finding(i: int) -> subprocess.CompletedProcess[str]:
+            return run_cli(
+                LTRO,
+                "append-finding",
+                "--project",
+                str(self.proj),
+                "--source",
+                f"SRC-{i}",
+                "--target",
+                f"obj-v{i}",
+                "--expectation",
+                "TBD",
+                "--observation",
+                f"Concurrent observation #{i}",
+                "--strength",
+                "clue",
+                "--status",
+                "SYNTHESIS_CLUE",
+                "--evidence-path",
+                f"runs/r{i}.json",
+            )
+
+        def do_dispatch(i: int) -> subprocess.CompletedProcess[str]:
+            return run_cli(
+                LTRO,
+                "dispatch",
+                "--project",
+                str(self.proj),
+                "--node",
+                "explore",
+                "--intent",
+                "explore",
+                "--header-only",
+                "--question-scope",
+                f"Parallel explore job #{i}",
+            )
+
+        with ThreadPoolExecutor(max_workers=14) as pool:
+            f_futs = [pool.submit(do_finding, i) for i in range(8)]
+            d_futs = [pool.submit(do_dispatch, i) for i in range(6)]
+            f_results = [f.result() for f in f_futs]
+            d_results = [d.result() for d in d_futs]
+
+        for r in f_results + d_results:
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+        ledger = json.loads((self.proj / ".ltro" / "ledger.json").read_text(encoding="utf-8"))
+        finding_ids = [f["finding_id"] for f in ledger["findings"]]
+        task_ids = sorted(ledger["dispatches"].keys())
+        self.assertEqual(len(finding_ids), 8)
+        self.assertEqual(sorted(finding_ids), [f"F-{i:04d}" for i in range(1, 9)])
+        self.assertEqual(task_ids, [f"T-{i:04d}" for i in range(1, 7)])
+
+        # Verify all 8 lines cleanly persisted in findings.md with zero corruption
+        f_lines = [
+            ln for ln in (self.proj / "findings.md").read_text(encoding="utf-8").splitlines() if ln.startswith("| F-")
+        ]
+        self.assertEqual(len(f_lines), 8)
+
+        # Verify every active concurrent explore task still has clean synced snapshots (no false guard error!)
+        for tid in task_ids:
+            m = run_cli(LTRO, "mark", "--project", str(self.proj), "--task", tid, "--status", "COLLECTED")
+            self.assertEqual(m.returncode, 0, m.stderr)
 
 
 if __name__ == "__main__":

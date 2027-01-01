@@ -10,14 +10,27 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 import re
 import sys
+import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+try:
+    import fcntl  # type: ignore[attr-defined]
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt  # type: ignore[import-not-found]
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 PROMPTS_DIR = SKILL_ROOT / "prompts"
@@ -63,6 +76,171 @@ MAX_REREVIEW_ROUNDS = 2
 DEFAULT_SEED_KEYS = ("seed", "random_seed", "seeds")
 IGNORED_DIR_NAMES = {"__pycache__", ".git", ".ltro", ".venv", "venv", "node_modules"}
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+LOCK_TIMEOUT_SECONDS = 15.0
+
+INPUT_SCHEMAS: dict[str, dict[str, Any]] = {
+    "t-diagnostics": {
+        "flag": "record-t --diagnostics-json",
+        "description": "Mandatory 4 non-blocking Gate T diagnostics on Round 0 (partial delta allowed on re-review rounds 1–2).",
+        "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "Gate T Diagnostics",
+            "type": "object",
+            "required": list(T_REQUIRED_DIAGNOSTICS),
+            "properties": {
+                "blind_areas": {"type": "string", "minLength": 1},
+                "innovation_standard": {"type": "string", "minLength": 1},
+                "orthogonality": {"type": "string", "minLength": 1},
+                "competing_explanations_and_controls": {"type": "string", "minLength": 1},
+            },
+            "additionalProperties": True,
+        },
+        "example": {
+            "blind_areas": "Hidden premise on token-length invariance; fails if rewrite ratio > 50%.",
+            "innovation_standard": "Mechanism upgrade over uniform masking; needs cross-family check for paradigm bar.",
+            "orthogonality": "Complements gradient-clipping papers; can replace the heuristic mask module.",
+            "competing_explanations_and_controls": "Gradient direction vs. norm coupling; control by matching norm while randomizing direction.",
+        },
+    },
+    "t-blocking": {
+        "flag": "record-t --blocking-json",
+        "description": "Verifiable hard-flaw blocking items for Gate T REJECT (never motivation, novelty, or unexhausted rivals).",
+        "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "Gate T Blocking Items",
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "required": ["category", "location", "fix"],
+                "properties": {
+                    "category": {"type": "string", "enum": list(T_BLOCKING_CATEGORIES)},
+                    "location": {"type": "string", "minLength": 1},
+                    "fix": {"type": "string", "minLength": 1},
+                },
+                "additionalProperties": True,
+            },
+        },
+        "example": [
+            {
+                "category": "logic_math_break",
+                "location": "Derivation Eq. (3)",
+                "fix": "Normalize by active non-padding token count instead of sequence length.",
+            }
+        ],
+    },
+    "e-blocking": {
+        "flag": "record-e --blocking-json",
+        "description": "Reproducible failing test cases or numerical discrepancies for Gate E REJECT.",
+        "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "Gate E Blocking Items",
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "required": ["case", "detail"],
+                "properties": {
+                    "case": {"type": "string", "minLength": 1},
+                    "detail": {"type": "string", "minLength": 1},
+                },
+                "additionalProperties": True,
+            },
+        },
+        "example": [
+            {
+                "case": "fixtures/non_bos_sample.json",
+                "detail": "Label mask shifted by +1 when tokenizer omits BOS token (expected span [0,4), got [1,5)).",
+            }
+        ],
+    },
+    "f-claims": {
+        "flag": "freeze-f --claims-json",
+        "description": "Immutable list of final claims and their claim types frozen before Gate F.",
+        "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "Gate F Frozen Claims",
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "required": ["claim", "claim_type"],
+                "properties": {
+                    "claim": {"type": "string", "minLength": 1},
+                    "claim_type": {"type": "string", "enum": list(CLAIM_TYPES)},
+                },
+                "additionalProperties": True,
+            },
+        },
+        "example": [
+            {
+                "claim": "Improves recall at 1% FPR by >= 5pp across paraphrase splits",
+                "claim_type": "effectiveness",
+            }
+        ],
+    },
+    "f-rubrics": {
+        "flag": "record-f --rubrics-json",
+        "description": "Per-Rubric Gate F grades with on-disk artifact paths (artifact_path must exist on disk for PASS/FAIL; may be empty for MISSING_EVIDENCE).",
+        "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "Gate F Rubrics Table",
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "required": ["rubric", "criterion", "evidence", "artifact_path", "grade"],
+                "properties": {
+                    "rubric": {"type": "string", "minLength": 1},
+                    "criterion": {"type": "string", "minLength": 1},
+                    "evidence": {"type": "string", "minLength": 1},
+                    "artifact_path": {"type": "string"},
+                    "grade": {"type": "string", "enum": list(RUBRIC_GRADES)},
+                },
+                "additionalProperties": True,
+            },
+        },
+        "example": [
+            {
+                "rubric": "R1",
+                "criterion": "+5pp recall @ 1% FPR vs baseline",
+                "evidence": "+8.2pp (0.892 vs 0.810 recomputed)",
+                "artifact_path": "sealed-holdout/confirm1_raw.json",
+                "grade": "PASS",
+            }
+        ],
+    },
+    "f-claims-audit": {
+        "flag": "record-f --claims-audit-json",
+        "description": "Gate F Claim-to-Evidence Type Audit matching every frozen (claim, claim_type) entry verbatim; mechanistic_attribution requires rival_distinguished=true for ACCEPT.",
+        "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "Gate F Claims Audit",
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "required": ["claim", "claim_type", "evidence_type_matched", "supported"],
+                "properties": {
+                    "claim": {"type": "string", "minLength": 1},
+                    "claim_type": {"type": "string", "enum": list(CLAIM_TYPES)},
+                    "evidence_type_matched": {"type": "boolean"},
+                    "supported": {"type": "boolean"},
+                    "rival_distinguished": {"type": "boolean"},
+                },
+                "additionalProperties": True,
+            },
+        },
+        "example": [
+            {
+                "claim": "Improves recall at 1% FPR by >= 5pp across paraphrase splits",
+                "claim_type": "effectiveness",
+                "evidence_type_matched": True,
+                "supported": True,
+            }
+        ],
+    },
+}
 
 
 class GuardError(Exception):
@@ -87,24 +265,103 @@ def validate_safe_id(value: str, label: str) -> str:
     return cleaned
 
 
+def _is_nonempty_str(val: Any) -> bool:
+    return isinstance(val, str) and bool(val.strip())
+
+
+@contextmanager
+def project_lock(
+    project: Path,
+    *,
+    shared: bool = False,
+    create: bool = False,
+    timeout: float = LOCK_TIMEOUT_SECONDS,
+) -> Iterator[None]:
+    """Cross-platform lock on persistent `.ltro/ledger.lock` protecting concurrent CLI access."""
+    lock_dir = project / ".ltro"
+    if create:
+        lock_dir.mkdir(parents=True, exist_ok=True)
+    elif not lock_dir.is_dir():
+        raise GuardError(f"Not an initialized ltro project (missing {ledger_path(project)}). Run `ltro.py init` first.")
+    lock_file = lock_dir / "ledger.lock"
+    fh = lock_file.open("a+b")
+    acquired = False
+    deadline = time.monotonic() + timeout
+    delay = 0.005
+    try:
+        if fcntl is not None:
+            mode = (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB
+            while True:
+                try:
+                    fcntl.flock(fh.fileno(), mode)
+                    acquired = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise GuardError(
+                            f"Timed out after {timeout:.1f}s waiting for project lock `{lock_file}`."
+                        )
+                    time.sleep(delay)
+                    delay = min(delay * 1.5, 0.05)
+        elif msvcrt is not None:
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"\0")
+                fh.flush()
+            fh.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    acquired = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise GuardError(
+                            f"Timed out after {timeout:.1f}s waiting for project lock `{lock_file}`."
+                        )
+                    time.sleep(delay)
+                    delay = min(delay * 1.5, 0.05)
+        yield
+    finally:
+        if acquired:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                elif msvcrt is not None:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        fh.close()
+
+
 def atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def atomic_write_json(path: Path, data: Any) -> None:
     atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
 
-def load_json_file(path: Path) -> Any:
+def load_json_file(path: Path, schema_name: str | None = None) -> Any:
+    hint = f" Hint: run `ltro.py schema {schema_name}`." if schema_name else ""
     if not path.is_file():
-        raise GuardError(f"JSON file not found: {path}")
+        raise GuardError(f"JSON file not found: {path}.{hint}")
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        raise GuardError(f"Invalid JSON in {path}: {exc}") from exc
+        raise GuardError(f"Invalid JSON in {path}: {exc}.{hint}") from exc
 
 
 def ledger_path(project: Path) -> Path:
@@ -131,6 +388,19 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def sha256_path(project: Path, raw_path: str) -> str:
+    p = Path(raw_path)
+    if not p.is_absolute():
+        p = project / p
+    p = p.resolve()
+    if not p.exists():
+        raise GuardError(f"Required path does not exist on disk: {raw_path}")
+    if p.is_file():
+        return sha256_file(p)
+    digest, _ = hash_code_paths(project, [str(p)], require_nonempty=True)
+    return digest
 
 
 def expand_paths(project: Path, raw_paths: list[str]) -> list[Path]:
@@ -247,7 +517,11 @@ def compute_e_fingerprint(
 ) -> dict[str, Any]:
     code_hash, normalized_files = hash_code_paths(project, code_paths, require_nonempty=require_code_paths)
     config_hash = hash_config_without_seeds(project, config_file, seed_keys)
-    norm_cfg = rel_key(project, Path(config_file) if Path(config_file).is_absolute() else project / config_file) if config_file else ""
+    norm_cfg = (
+        rel_key(project, Path(config_file) if Path(config_file).is_absolute() else project / config_file)
+        if config_file
+        else ""
+    )
     combined = hashlib.sha256(
         json.dumps(
             {
@@ -292,6 +566,89 @@ def ensure_inside_sealed_holdout(project: Path, raw_path: str) -> Path:
     except ValueError as exc:
         raise GuardError(f"Holdout artifact must reside inside `{sealed_dir}`, got `{p}`.") from exc
     return p
+
+
+def resolve_existing_artifact(project: Path, raw_path: str) -> Path:
+    p = Path(raw_path)
+    if not p.is_absolute():
+        p = project / p
+    p = p.resolve()
+    if not p.exists():
+        raise GuardError(f"Artifact path does not exist on disk: `{raw_path}`.")
+    return p
+
+
+def verify_freeze_integrity(project: Path, fr: dict[str, Any]) -> list[str]:
+    """Fail-closed verification of every SHA-256 frozen hash recorded in a Gate F freeze manifest."""
+    errors: list[str] = []
+    manifest_rel = fr.get("manifest_path", "")
+    manifest_sha = fr.get("manifest_sha256", "")
+    if not _is_nonempty_str(manifest_rel) or not _is_nonempty_str(manifest_sha):
+        errors.append(f"freeze `{fr.get('freeze_id', '?')}` missing `manifest_path` or `manifest_sha256`")
+    else:
+        mp = project / manifest_rel
+        if not mp.is_file():
+            errors.append(f"freeze manifest missing on disk: {manifest_rel}")
+        elif sha256_file(mp) != manifest_sha:
+            errors.append(f"freeze manifest mutated on disk: {manifest_rel}")
+
+    hashes = fr.get("frozen_hashes")
+    if not isinstance(hashes, dict) or not hashes:
+        errors.append(f"freeze `{fr.get('freeze_id', '?')}` missing `frozen_hashes` block")
+        return errors
+
+    def _check_required_path_hash(label: str, raw_p: Any, expected_sha: Any) -> None:
+        if not _is_nonempty_str(raw_p):
+            errors.append(f"frozen {label} path is missing or empty")
+            return
+        if not _is_nonempty_str(expected_sha) or expected_sha == "NONE":
+            errors.append(f"frozen {label} SHA-256 is missing or NONE: {raw_p}")
+            return
+        try:
+            actual = sha256_path(project, raw_p)
+        except GuardError:
+            errors.append(f"frozen {label} missing on disk: {raw_p}")
+            return
+        if actual != expected_sha:
+            errors.append(f"frozen {label} SHA-256 mismatch (mutated after freeze): {raw_p}")
+
+    _check_required_path_hash(
+        "benchmark_artifact", fr.get("benchmark_artifact"), hashes.get("benchmark_artifact_sha256")
+    )
+    _check_required_path_hash("rubrics_ref", fr.get("rubrics_ref"), hashes.get("rubrics_sha256"))
+
+    cfg_ref = fr.get("config_ref")
+    if not _is_nonempty_str(cfg_ref):
+        errors.append("frozen config_ref is missing or empty")
+    elif cfg_ref != "NONE":
+        _check_required_path_hash("config_ref", cfg_ref, hashes.get("config_sha256"))
+
+    e_cfg_file = fr.get("e_config_file", "")
+    if _is_nonempty_str(e_cfg_file):
+        _check_required_path_hash("e_config_file", e_cfg_file, hashes.get("e_config_sha256"))
+
+    cand_sha = hashes.get("candidate_artifact_sha256", "NONE")
+    if _is_nonempty_str(cand_sha) and cand_sha != "NONE":
+        _check_required_path_hash("candidate_ref", fr.get("candidate_ref"), cand_sha)
+
+    code_map = hashes.get("code_files_sha256")
+    if not isinstance(code_map, dict) or not code_map:
+        errors.append("frozen `code_files_sha256` is missing or empty")
+    else:
+        for rel_code, expected_sha in code_map.items():
+            _check_required_path_hash(f"code file `{rel_code}`", rel_code, expected_sha)
+
+    expected_claims_sha = hashes.get("claims_sha256")
+    if not _is_nonempty_str(expected_claims_sha) or expected_claims_sha == "NONE":
+        errors.append("frozen `claims_sha256` is missing or NONE")
+    else:
+        claims_sha = hashlib.sha256(
+            json.dumps(fr.get("claims", []), sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        if claims_sha != expected_claims_sha:
+            errors.append("frozen claims SHA-256 mismatch")
+
+    return errors
 
 
 def snapshot_protected_files(
@@ -567,7 +924,7 @@ def save_ledger(project: Path, ledger: dict[str, Any]) -> None:
     atomic_write_json(ledger_path(project), ledger)
 
 
-def _check_active_task(task: dict[str, Any], expected_node: str, task_id: str) -> None:
+def _check_active_task(task: dict[str, Any] | None, expected_node: str, task_id: str) -> None:
     if not task or task.get("node") != expected_node:
         raise GuardError(f"Task `{task_id}` is not a valid `{expected_node}` dispatch.")
     if task.get("status") not in ("IN_PROGRESS", "PENDING_COLLECTION"):
@@ -586,67 +943,105 @@ def _parse_seed_keys_arg(raw: str | None) -> list[str] | None:
 # --- Subcommands -------------------------------------------------------------
 
 
+def cmd_schema(args: argparse.Namespace) -> int:
+    name = args.name
+    if name == "list":
+        if args.json:
+            print(
+                json.dumps(
+                    {k: {"flag": v["flag"], "description": v["description"]} for k, v in INPUT_SCHEMAS.items()},
+                    indent=2,
+                )
+            )
+            return 0
+        print("Available input JSON schemas (`ltro.py schema <name> [--example]`):")
+        for k, v in INPUT_SCHEMAS.items():
+            print(f"  - {k:16s} ({v['flag']}): {v['description']}")
+        return 0
+
+    if name == "all":
+        payload = {k: (v["example"] if args.example else v) for k, v in INPUT_SCHEMAS.items()}
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    spec = INPUT_SCHEMAS.get(name)
+    if not spec:
+        return fail(f"Unknown schema `{name}`. Available: {', '.join(INPUT_SCHEMAS.keys())}, list, all.")
+    if args.example:
+        print(json.dumps(spec["example"], indent=2, ensure_ascii=False))
+    else:
+        print(json.dumps(spec, indent=2, ensure_ascii=False))
+    return 0
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    lp = ledger_path(project)
-    if lp.exists() and not args.force:
-        return fail(f"Project already initialized at {project} (pass --force to reinitialize).")
-
     splits = [validate_safe_id(s, "holdout split") for s in args.holdout_splits.split(",") if s.strip()]
     for sub in (".ltro", "gates/t", "gates/e", "gates/f", "runs", "fixtures", "sealed-holdout"):
         (project / sub).mkdir(parents=True, exist_ok=True)
 
-    holdout_map = {
-        s: {"status": "FRESH", "sealed_path": "", "note": "Uncontaminated holdout split", "last_rejected_freeze": ""}
-        for s in splits
-    }
+    with project_lock(project, shared=False, create=True):
+        lp = ledger_path(project)
+        if lp.exists() and not args.force:
+            return fail(f"Project already initialized at {project} (pass --force to reinitialize).")
 
-    ledger: dict[str, Any] = {
-        "schema_version": 2,
-        "research_question": args.question.strip(),
-        "rubrics_ref": args.rubrics_ref,
-        "budget": args.budget.strip(),
-        "program_status": "ACTIVE",
-        "current_intent": "explore",
-        "current_position": "SELECTING",
-        "next_action": "Confirm RESEARCH_BRIEF.md (Rubrics, Benchmark, fixtures, holdout splits), then pick first step.",
-        "counters": {},
-        "dispatches": {},
-        "gate_t_threads": {},
-        "gate_e_threads": {},
-        "e_accepts": {},
-        "runs": {},
-        "freezes": {},
-        "gate_f_verdicts": {},
-        "holdout_splits": holdout_map,
-        "findings": [],
-        "alerts": [],
-        "created_at": utc_now(),
-        "updated_at": utc_now(),
-    }
+        holdout_map = {
+            s: {
+                "status": "FRESH",
+                "sealed_path": "",
+                "note": "Uncontaminated holdout split",
+                "last_rejected_freeze": "",
+            }
+            for s in splits
+        }
 
-    brief_path = project / "RESEARCH_BRIEF.md"
-    if not brief_path.exists() or args.force:
-        tpl = (RESOURCES_DIR / "RESEARCH_BRIEF.template.md").read_text(encoding="utf-8")
-        brief_text = (
-            tpl.replace("{{RESEARCH_QUESTION}}", args.question.strip())
-            .replace("{{BUDGET}}", args.budget.strip())
-            .replace("{{HOLDOUT_SPLITS}}", ", ".join(splits) if splits else "TBD")
-        )
-        atomic_write_text(brief_path, brief_text)
+        ledger: dict[str, Any] = {
+            "schema_version": 3,
+            "research_question": args.question.strip(),
+            "rubrics_ref": args.rubrics_ref,
+            "budget": args.budget.strip(),
+            "program_status": "ACTIVE",
+            "current_intent": "explore",
+            "current_position": "SELECTING",
+            "next_action": "Confirm RESEARCH_BRIEF.md (Rubrics, Benchmark, fixtures, holdout splits), then pick first step.",
+            "counters": {},
+            "dispatches": {},
+            "gate_t_threads": {},
+            "gate_e_threads": {},
+            "e_accepts": {},
+            "runs": {},
+            "freezes": {},
+            "gate_f_verdicts": {},
+            "holdout_splits": holdout_map,
+            "findings": [],
+            "alerts": [],
+            "created_at": utc_now(),
+            "updated_at": utc_now(),
+        }
 
-    findings_path = project / "findings.md"
-    if not findings_path.exists() or args.force:
-        atomic_write_text(findings_path, (RESOURCES_DIR / "findings.template.md").read_text(encoding="utf-8"))
+        brief_path = project / "RESEARCH_BRIEF.md"
+        if not brief_path.exists() or args.force:
+            tpl = (RESOURCES_DIR / "RESEARCH_BRIEF.template.md").read_text(encoding="utf-8")
+            brief_text = (
+                tpl.replace("{{RESEARCH_QUESTION}}", args.question.strip())
+                .replace("{{BUDGET}}", args.budget.strip())
+                .replace("{{HOLDOUT_SPLITS}}", ", ".join(splits) if splits else "TBD")
+            )
+            atomic_write_text(brief_path, brief_text)
 
-    save_ledger(project, ledger)
+        findings_path = project / "findings.md"
+        if not findings_path.exists() or args.force:
+            atomic_write_text(findings_path, (RESOURCES_DIR / "findings.template.md").read_text(encoding="utf-8"))
+
+        save_ledger(project, ledger)
     print(f"Initialized ltro workspace at {project}")
     return 0
 
 
 def cmd_status(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    ledger = load_ledger(project)
+    with project_lock(project, shared=True):
+        ledger = load_ledger(project)
 
     active_dispatches = [d for d in ledger["dispatches"].values() if d["status"] != "COLLECTED"]
     pending_t = {
@@ -705,244 +1100,256 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_budget(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    ledger = load_ledger(project)
-    ledger["budget"] = args.set.strip()
-    save_ledger(project, ledger)
+    with project_lock(project, shared=False):
+        ledger = load_ledger(project)
+        ledger["budget"] = args.set.strip()
+        save_ledger(project, ledger)
     print(f"Updated remaining budget -> {ledger['budget']}")
     return 0
 
 
 def cmd_dispatch(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    ledger = load_ledger(project)
-    if ledger["program_status"] != "ACTIVE":
-        return fail(f"Program is closed (`{ledger['program_status']}`); cannot dispatch new work.")
+    with project_lock(project, shared=False):
+        ledger = load_ledger(project)
+        if ledger["program_status"] != "ACTIVE":
+            return fail(f"Program is closed (`{ledger['program_status']}`); cannot dispatch new work.")
 
-    node = args.node
-    intent = args.intent
-    gate_ctx_parts: list[str] = []
-    if args.mode:
-        gate_ctx_parts.append(f"mode={args.mode}")
+        node = args.node
+        intent = args.intent
+        gate_ctx_parts: list[str] = []
+        if args.mode:
+            gate_ctx_parts.append(f"mode={args.mode}")
 
-    target_id = validate_safe_id(args.target_id, "target-id") if args.target_id else ""
-    freeze_id = validate_safe_id(args.freeze_id, "freeze-id") if args.freeze_id else ""
-    holdout_split = validate_safe_id(args.holdout_split, "holdout-split") if args.holdout_split else ""
-    extra_guard_paths: list[str] = list(args.code_paths or [])
-    rereview_round = 0
+        target_id = validate_safe_id(args.target_id, "target-id") if args.target_id else ""
+        freeze_id = validate_safe_id(args.freeze_id, "freeze-id") if args.freeze_id else ""
+        holdout_split = validate_safe_id(args.holdout_split, "holdout-split") if args.holdout_split else ""
+        extra_guard_paths: list[str] = list(args.code_paths or [])
+        rereview_round = 0
 
-    if node == "gate-t":
-        if not target_id:
-            return fail("`gate-t` dispatch requires `--target-id <theory-or-method-id>`.")
-        for existing in ledger["dispatches"].values():
-            if existing["node"] == "gate-t" and existing.get("target_id") == target_id and existing["status"] != "COLLECTED":
-                return fail(
-                    f"Active uncollected `gate-t` dispatch `{existing['task_id']}` already exists for `{target_id}`."
-                )
-        th = ledger["gate_t_threads"].get(target_id)
-        if th:
-            if th["status"] == "ACCEPTED":
-                return fail(f"`gate-t` target `{target_id}` is already ACCEPTED; create a new version ID if revised.")
-            if th["status"] == "EXHAUSTED_NEEDS_ACTION":
-                return fail(
-                    f"`gate-t` target `{target_id}` hit the {MAX_REREVIEW_ROUNDS}-round re-review cap. "
-                    "Run `ltro.py downgrade-t` (empirical_trial or archive_pivot) instead of re-reviewing."
-                )
-            if th["status"] in ("DOWNGRADED_EMPIRICAL", "ARCHIVED_PIVOT"):
-                return fail(f"`gate-t` target `{target_id}` is closed (`{th['status']}`).")
-            rereview_round = int(th["last_round"]) + 1
-            if rereview_round > MAX_REREVIEW_ROUNDS:
-                return fail(f"`gate-t` re-review cap ({MAX_REREVIEW_ROUNDS}) exceeded for `{target_id}`.")
-            prior_blockers = "; ".join(
-                f"[{b['category']}] {b['location']}: {b['fix']}" for b in th.get("last_blocking", [])
-            )
-            diff_str = args.diff_summary or "unspecified diff"
-            gate_ctx_parts.append(
-                f"T re-review round {rereview_round}/{MAX_REREVIEW_ROUNDS} | prior blocking items: {prior_blockers} | diff/affected slice: {diff_str}"
-            )
-        else:
-            gate_ctx_parts.append("T initial review (round 0/2; deliver all 4 mandatory non-blocking diagnostics)")
-
-    elif node == "gate-e":
-        if not target_id or not args.e_level:
-            return fail("`gate-e` dispatch requires `--target-id <impl-id>` and `--e-level <LIGHT_E|FULL_E>`.")
-        # Require non-empty code paths resolving to >=1 file so Gate E always guards real code
-        hash_code_paths(project, extra_guard_paths, require_nonempty=True)
-        for existing in ledger["dispatches"].values():
-            if existing["node"] == "gate-e" and existing.get("target_id") == target_id and existing["status"] != "COLLECTED":
-                return fail(
-                    f"Active uncollected `gate-e` dispatch `{existing['task_id']}` already exists for `{target_id}`."
-                )
-        th = ledger["gate_e_threads"].get(target_id)
-        slice_str = args.e_slice or args.diff_summary or "full target slice"
-        if th:
-            if th["status"] in ("ACCEPTED", "REVOKED"):
-                return fail(
-                    f"`gate-e` target `{target_id}` is `{th['status']}`; use a new target-id for a new revision."
-                )
-            if th["status"] == "EXHAUSTED_MUST_ROLLBACK":
-                return fail(
-                    f"`gate-e` target `{target_id}` hit the {MAX_REREVIEW_ROUNDS}-round cap. "
-                    "Never run buggy code: roll back, shrink scope, or switch implementation with a new target-id."
-                )
-            if th.get("level") and th["level"] != args.e_level:
-                return fail(
-                    f"`gate-e` target `{target_id}` started at `{th['level']}`; "
-                    f"cannot switch to `{args.e_level}` mid-thread (start a new target-id instead)."
-                )
-            rereview_round = int(th["last_round"]) + 1
-            if rereview_round > MAX_REREVIEW_ROUNDS:
-                return fail(f"`gate-e` re-review cap ({MAX_REREVIEW_ROUNDS}) exceeded for `{target_id}`.")
-            prior_blockers = "; ".join(
-                f"{b.get('case', 'case')}: {b.get('detail', '')}" for b in th.get("last_blocking", [])
-            )
-            gate_ctx_parts.append(
-                f"E {args.e_level} re-review round {rereview_round}/{MAX_REREVIEW_ROUNDS} | prior blocking items: {prior_blockers} | diff/affected slice: {slice_str}"
-            )
-        else:
-            gate_ctx_parts.append(f"E {args.e_level} initial verification (round 0/2) | slice: {slice_str}")
-
-    elif node == "experiment":
-        if args.re_analysis_only:
-            if intent == "final-gate" or holdout_split:
-                return fail("`--re-analysis-only` cannot be combined with `--intent final-gate` or `--holdout-split`.")
-            gate_ctx_parts.append("re-analysis-only (no new run; Gate E bypassed)")
-        else:
-            if intent == "final-gate" and not holdout_split:
-                return fail("`experiment` dispatch with `--intent final-gate` requires `--holdout-split <split>`.")
-            if not args.e_accept_id:
-                return fail(
-                    "`experiment` dispatch for a new run requires `--e-accept-id <E-XXXX>` (or pass `--re-analysis-only`)."
-                )
-            required_level = (
-                "FULL_E"
-                if (intent in ("broaden-claim", "final-gate") or args.formal or holdout_split)
-                else "LIGHT_E"
-            )
-            if not args.data_ref or not args.eval_ref:
-                return fail("New `experiment` dispatch requires `--data-ref` and `--eval-ref` to verify Gate E coverage.")
-            seed_keys = _parse_seed_keys_arg(args.seed_keys)
-            ok, msg, rec = check_e_coverage(
-                project,
-                ledger,
-                args.e_accept_id,
-                required_level,
-                extra_guard_paths,
-                args.config_file,
-                seed_keys,
-                args.data_ref,
-                args.eval_ref,
-            )
-            if not ok:
-                return fail(msg)
-            if holdout_split:
-                sp = ledger["holdout_splits"].get(holdout_split)
-                if not sp:
-                    return fail(f"Unknown holdout split `{holdout_split}` (declare in init or ledger).")
-                if sp["status"] != "FRESH":
+        if node == "gate-t":
+            if not target_id:
+                return fail("`gate-t` dispatch requires `--target-id <theory-or-method-id>`.")
+            for existing in ledger["dispatches"].values():
+                if existing["node"] == "gate-t" and existing.get("target_id") == target_id and existing["status"] != "COLLECTED":
                     return fail(
-                        f"Holdout split `{holdout_split}` has status `{sp['status']}` (must be `FRESH` for a new holdout run; "
-                        "never repeatedly tune or re-run on an already-sealed/rejected/downgraded split)."
+                        f"Active uncollected `gate-t` dispatch `{existing['task_id']}` already exists for `{target_id}`."
                     )
-                for existing in ledger["dispatches"].values():
-                    if (
-                        existing["node"] == "experiment"
-                        and existing.get("holdout_split") == holdout_split
-                        and existing["status"] != "COLLECTED"
-                    ):
-                        return fail(
-                            f"Active uncollected holdout `experiment` dispatch `{existing['task_id']}` already targets `{holdout_split}`."
-                        )
+            th = ledger["gate_t_threads"].get(target_id)
+            if th:
+                if th["status"] == "ACCEPTED":
+                    return fail(f"`gate-t` target `{target_id}` is already ACCEPTED; create a new version ID if revised.")
+                if th["status"] == "EXHAUSTED_NEEDS_ACTION":
+                    return fail(
+                        f"`gate-t` target `{target_id}` hit the {MAX_REREVIEW_ROUNDS}-round re-review cap. "
+                        "Run `ltro.py downgrade-t` (empirical_trial or archive_pivot) instead of re-reviewing."
+                    )
+                if th["status"] in ("DOWNGRADED_EMPIRICAL", "ARCHIVED_PIVOT"):
+                    return fail(f"`gate-t` target `{target_id}` is closed (`{th['status']}`).")
+                rereview_round = int(th["last_round"]) + 1
+                if rereview_round > MAX_REREVIEW_ROUNDS:
+                    return fail(f"`gate-t` re-review cap ({MAX_REREVIEW_ROUNDS}) exceeded for `{target_id}`.")
+                prior_blockers = "; ".join(
+                    f"[{b['category']}] {b['location']}: {b['fix']}" for b in th.get("last_blocking", [])
+                )
+                diff_str = args.diff_summary or "unspecified diff"
                 gate_ctx_parts.append(
-                    f"valid {args.e_accept_id} ({rec['level']}, slice={rec['slice']}) | SEALED HOLDOUT RUN split={holdout_split}"
+                    f"T re-review round {rereview_round}/{MAX_REREVIEW_ROUNDS} | prior blocking items: {prior_blockers} | diff/affected slice: {diff_str}"
                 )
             else:
-                gate_ctx_parts.append(f"valid {args.e_accept_id} ({rec['level']}, slice={rec['slice']})")
+                gate_ctx_parts.append("T initial review (round 0/2; deliver all 4 mandatory non-blocking diagnostics)")
 
-    elif node == "gate-f":
-        if intent != "final-gate":
-            return fail("`gate-f` dispatch must use `--intent final-gate`.")
-        if not freeze_id:
-            return fail("`gate-f` dispatch requires `--freeze-id <F-FREEZE-ID>` (run `ltro.py freeze-f` first).")
-        fr = ledger["freezes"].get(freeze_id)
-        if not fr:
-            return fail(f"Unknown freeze manifest `{freeze_id}`.")
-        if fr.get("invalidated"):
-            return fail(f"Freeze `{freeze_id}` was invalidated by post-hoc bug revocation or holdout downgrade.")
-        e_rec = ledger["e_accepts"].get(fr["e_accept_id"])
-        if not e_rec or e_rec["status"] != "VALID" or e_rec["level"] != "FULL_E":
-            return fail(f"Freeze `{freeze_id}` lacks a VALID `FULL_E` ACCEPT (`{fr['e_accept_id']}`).")
-        run_rec = ledger["runs"].get(fr["benchmark_run_id"])
-        if not run_rec or run_rec["status"] != "COMPLETED" or run_rec.get("invalidated") or not run_rec.get("is_holdout"):
-            return fail(f"Freeze `{freeze_id}` benchmark run `{fr['benchmark_run_id']}` is not COMPLETED, holdout, & valid.")
-        sp = ledger["holdout_splits"].get(fr["holdout_split"])
-        if not sp or sp["status"] == "DOWNGRADED_TO_EXPLORE":
-            return fail(f"Freeze `{freeze_id}` holdout split `{fr['holdout_split']}` is contaminated/downgraded.")
-        # Guard frozen manifest, benchmark artifact, and verified code/config from Gate F mutation
-        for p_ref in (
-            fr.get("manifest_path", ""),
-            fr.get("benchmark_artifact", ""),
-            *e_rec["fingerprint"].get("code_files", []),
-            e_rec["fingerprint"].get("config_file", ""),
-        ):
-            if p_ref and p_ref not in extra_guard_paths:
-                extra_guard_paths.append(p_ref)
-        gate_ctx_parts.append(
-            f"freeze={freeze_id} ({fr['manifest_path']}) | Rubrics={fr['rubrics_ref']} | "
-            f"FULL_E={fr['e_accept_id']} | run={fr['benchmark_run_id']} | holdout={fr['holdout_split']} ({sp['status']})"
+        elif node == "gate-e":
+            if not target_id or not args.e_level:
+                return fail("`gate-e` dispatch requires `--target-id <impl-id>` and `--e-level <LIGHT_E|FULL_E>`.")
+            hash_code_paths(project, extra_guard_paths, require_nonempty=True)
+            for existing in ledger["dispatches"].values():
+                if existing["node"] == "gate-e" and existing.get("target_id") == target_id and existing["status"] != "COLLECTED":
+                    return fail(
+                        f"Active uncollected `gate-e` dispatch `{existing['task_id']}` already exists for `{target_id}`."
+                    )
+            th = ledger["gate_e_threads"].get(target_id)
+            slice_str = args.e_slice or args.diff_summary or "full target slice"
+            if th:
+                if th["status"] in ("ACCEPTED", "REVOKED"):
+                    return fail(
+                        f"`gate-e` target `{target_id}` is `{th['status']}`; use a new target-id for a new revision."
+                    )
+                if th["status"] == "EXHAUSTED_MUST_ROLLBACK":
+                    return fail(
+                        f"`gate-e` target `{target_id}` hit the {MAX_REREVIEW_ROUNDS}-round cap. "
+                        "Never run buggy code: roll back, shrink scope, or switch implementation with a new target-id."
+                    )
+                if th.get("level") and th["level"] != args.e_level:
+                    return fail(
+                        f"`gate-e` target `{target_id}` started at `{th['level']}`; "
+                        f"cannot switch to `{args.e_level}` mid-thread (start a new target-id instead)."
+                    )
+                rereview_round = int(th["last_round"]) + 1
+                if rereview_round > MAX_REREVIEW_ROUNDS:
+                    return fail(f"`gate-e` re-review cap ({MAX_REREVIEW_ROUNDS}) exceeded for `{target_id}`.")
+                prior_blockers = "; ".join(
+                    f"{b.get('case', 'case')}: {b.get('detail', '')}" for b in th.get("last_blocking", [])
+                )
+                gate_ctx_parts.append(
+                    f"E {args.e_level} re-review round {rereview_round}/{MAX_REREVIEW_ROUNDS} | prior blocking items: {prior_blockers} | diff/affected slice: {slice_str}"
+                )
+            else:
+                gate_ctx_parts.append(f"E {args.e_level} initial verification (round 0/2) | slice: {slice_str}")
+
+        elif node == "experiment":
+            if args.re_analysis_only:
+                if intent == "final-gate" or holdout_split:
+                    return fail("`--re-analysis-only` cannot be combined with `--intent final-gate` or `--holdout-split`.")
+                gate_ctx_parts.append("re-analysis-only (no new run; Gate E bypassed)")
+            else:
+                if intent == "final-gate" and not holdout_split:
+                    return fail("`experiment` dispatch with `--intent final-gate` requires `--holdout-split <split>`.")
+                if not args.e_accept_id:
+                    return fail(
+                        "`experiment` dispatch for a new run requires `--e-accept-id <E-XXXX>` (or pass `--re-analysis-only`)."
+                    )
+                required_level = (
+                    "FULL_E"
+                    if (intent in ("broaden-claim", "final-gate") or args.formal or holdout_split)
+                    else "LIGHT_E"
+                )
+                if not args.data_ref or not args.eval_ref:
+                    return fail("New `experiment` dispatch requires `--data-ref` and `--eval-ref` to verify Gate E coverage.")
+                seed_keys = _parse_seed_keys_arg(args.seed_keys)
+                ok, msg, rec = check_e_coverage(
+                    project,
+                    ledger,
+                    args.e_accept_id,
+                    required_level,
+                    extra_guard_paths,
+                    args.config_file,
+                    seed_keys,
+                    args.data_ref,
+                    args.eval_ref,
+                )
+                if not ok:
+                    return fail(msg)
+                if holdout_split:
+                    sp = ledger["holdout_splits"].get(holdout_split)
+                    if not sp:
+                        return fail(f"Unknown holdout split `{holdout_split}` (declare in init or ledger).")
+                    if sp["status"] != "FRESH":
+                        return fail(
+                            f"Holdout split `{holdout_split}` has status `{sp['status']}` (must be `FRESH` for a new holdout run; "
+                            "never repeatedly tune or re-run on an already-sealed/rejected/downgraded split)."
+                        )
+                    for existing in ledger["dispatches"].values():
+                        if (
+                            existing["node"] == "experiment"
+                            and existing.get("holdout_split") == holdout_split
+                            and existing["status"] != "COLLECTED"
+                        ):
+                            return fail(
+                                f"Active uncollected holdout `experiment` dispatch `{existing['task_id']}` already targets `{holdout_split}`."
+                            )
+                    gate_ctx_parts.append(
+                        f"valid {args.e_accept_id} ({rec['level']}, slice={rec['slice']}) | SEALED HOLDOUT RUN split={holdout_split}"
+                    )
+                else:
+                    gate_ctx_parts.append(f"valid {args.e_accept_id} ({rec['level']}, slice={rec['slice']})")
+
+        elif node == "gate-f":
+            if intent != "final-gate":
+                return fail("`gate-f` dispatch must use `--intent final-gate`.")
+            if not freeze_id:
+                return fail("`gate-f` dispatch requires `--freeze-id <F-FREEZE-ID>` (run `ltro.py freeze-f` first).")
+            fr = ledger["freezes"].get(freeze_id)
+            if not fr:
+                return fail(f"Unknown freeze manifest `{freeze_id}`.")
+            if fr.get("invalidated"):
+                return fail(f"Freeze `{freeze_id}` was invalidated by post-hoc bug revocation or holdout downgrade.")
+            freeze_errs = verify_freeze_integrity(project, fr)
+            if freeze_errs:
+                return fail("Freeze integrity check failed before `gate-f` dispatch:\n  - " + "\n  - ".join(freeze_errs))
+            e_rec = ledger["e_accepts"].get(fr["e_accept_id"])
+            if not e_rec or e_rec["status"] != "VALID" or e_rec["level"] != "FULL_E":
+                return fail(f"Freeze `{freeze_id}` lacks a VALID `FULL_E` ACCEPT (`{fr['e_accept_id']}`).")
+            run_rec = ledger["runs"].get(fr["benchmark_run_id"])
+            if not run_rec or run_rec["status"] != "COMPLETED" or run_rec.get("invalidated") or not run_rec.get("is_holdout"):
+                return fail(f"Freeze `{freeze_id}` benchmark run `{fr['benchmark_run_id']}` is not COMPLETED, holdout, & valid.")
+            sp = ledger["holdout_splits"].get(fr["holdout_split"])
+            if not sp or sp["status"] == "DOWNGRADED_TO_EXPLORE":
+                return fail(f"Freeze `{freeze_id}` holdout split `{fr['holdout_split']}` is contaminated/downgraded.")
+            cand_guard = (
+                fr.get("candidate_ref", "")
+                if fr.get("frozen_hashes", {}).get("candidate_artifact_sha256", "NONE") not in ("", "NONE")
+                else ""
+            )
+            for p_ref in (
+                fr.get("manifest_path", ""),
+                fr.get("benchmark_artifact", ""),
+                fr.get("rubrics_ref", ""),
+                fr.get("config_ref", ""),
+                fr.get("e_config_file", ""),
+                cand_guard,
+                *e_rec["fingerprint"].get("code_files", []),
+                e_rec["fingerprint"].get("config_file", ""),
+            ):
+                if p_ref and p_ref != "NONE" and p_ref not in extra_guard_paths:
+                    extra_guard_paths.append(p_ref)
+            gate_ctx_parts.append(
+                f"freeze={freeze_id} ({fr['manifest_path']}) | Rubrics={fr['rubrics_ref']} | "
+                f"FULL_E={fr['e_accept_id']} | run={fr['benchmark_run_id']} | holdout={fr['holdout_split']} ({sp['status']})"
+            )
+
+        else:
+            if not gate_ctx_parts:
+                gate_ctx_parts.append(f"deliverable per {NODE_PROMPT_FILES[node]}")
+
+        task_id = next_id(ledger, "task", "T")
+        status = "PLANNED" if args.plan_only else "IN_PROGRESS"
+        task_record: dict[str, Any] = {
+            "task_id": task_id,
+            "node": node,
+            "intent": intent,
+            "status": status,
+            "question_scope": args.question_scope.strip(),
+            "expected_gate_context": "; ".join(gate_ctx_parts),
+            "evidence": (args.evidence or "").strip(),
+            "target_id": target_id,
+            "mode": args.mode or "",
+            "rereview_round": rereview_round,
+            "e_level": args.e_level or "",
+            "e_accept_id": args.e_accept_id or "",
+            "re_analysis_only": bool(args.re_analysis_only),
+            "freeze_id": freeze_id,
+            "holdout_split": holdout_split,
+            "code_paths": extra_guard_paths,
+            "config_file": args.config_file or "",
+            "deliverable": "",
+            "guard_snapshots": {},
+            "guard_violations": [],
+            "created_at": utc_now(),
+            "updated_at": utc_now(),
+        }
+        ledger["dispatches"][task_id] = task_record
+        ledger["current_intent"] = intent
+        ledger["current_position"] = f"NODE_RUNNING:{node}" if status == "IN_PROGRESS" else f"PLANNED:{node}"
+        if args.decision_at_stake:
+            ledger["next_action"] = f"Dispatched {task_id} ({node}): decision at stake — {args.decision_at_stake}"
+        save_ledger(project, ledger)
+
+        task_record["guard_snapshots"] = snapshot_protected_files(
+            project, node, ledger, extra_guard_paths, args.config_file
+        )
+        atomic_write_json(ledger_path(project), ledger)
+
+        dispatch_header = "\n".join(
+            [
+                f"Node: {node} | Intent: {intent} | Task-ID: {task_id}",
+                f"Research Question: {ledger['research_question']}",
+                f"Question to Answer / Scope: {task_record['question_scope']}",
+                f"Expected Output & Gate Context: {task_record['expected_gate_context']}",
+                f"Evidence & Artifacts: {task_record['evidence'] or 'See RESEARCH_BRIEF.md, STATE.md, and findings.md'}",
+            ]
         )
 
-    else:
-        if not gate_ctx_parts:
-            gate_ctx_parts.append(f"deliverable per {NODE_PROMPT_FILES[node]}")
-
-    task_id = next_id(ledger, "task", "T")
-    status = "PLANNED" if args.plan_only else "IN_PROGRESS"
-    task_record: dict[str, Any] = {
-        "task_id": task_id,
-        "node": node,
-        "intent": intent,
-        "status": status,
-        "question_scope": args.question_scope.strip(),
-        "expected_gate_context": "; ".join(gate_ctx_parts),
-        "evidence": (args.evidence or "").strip(),
-        "target_id": target_id,
-        "mode": args.mode or "",
-        "rereview_round": rereview_round,
-        "e_level": args.e_level or "",
-        "e_accept_id": args.e_accept_id or "",
-        "re_analysis_only": bool(args.re_analysis_only),
-        "freeze_id": freeze_id,
-        "holdout_split": holdout_split,
-        "code_paths": extra_guard_paths,
-        "config_file": args.config_file or "",
-        "deliverable": "",
-        "guard_snapshots": {},
-        "guard_violations": [],
-        "created_at": utc_now(),
-        "updated_at": utc_now(),
-    }
-    ledger["dispatches"][task_id] = task_record
-    ledger["current_intent"] = intent
-    ledger["current_position"] = f"NODE_RUNNING:{node}" if status == "IN_PROGRESS" else f"PLANNED:{node}"
-    if args.decision_at_stake:
-        ledger["next_action"] = f"Dispatched {task_id} ({node}): decision at stake — {args.decision_at_stake}"
-    save_ledger(project, ledger)
-
-    # Snapshot protected files AFTER Center writes STATE.md
-    task_record["guard_snapshots"] = snapshot_protected_files(
-        project, node, ledger, extra_guard_paths, args.config_file
-    )
-    atomic_write_json(ledger_path(project), ledger)
-
-    dispatch_header = "\n".join(
-        [
-            f"Node: {node} | Intent: {intent} | Task-ID: {task_id}",
-            f"Research Question: {ledger['research_question']}",
-            f"Question to Answer / Scope: {task_record['question_scope']}",
-            f"Expected Output & Gate Context: {task_record['expected_gate_context']}",
-            f"Evidence & Artifacts: {task_record['evidence'] or 'See RESEARCH_BRIEF.md, STATE.md, and findings.md'}",
-        ]
-    )
     if args.header_only:
         packet = f"## Dispatch\n\n```text\n{dispatch_header}\n```\n"
     else:
@@ -967,295 +1374,335 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
 
 def cmd_mark(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    ledger = load_ledger(project)
-    task = ledger["dispatches"].get(args.task)
-    if not task:
-        return fail(f"Unknown Task-ID: {args.task}")
+    with project_lock(project, shared=False):
+        ledger = load_ledger(project)
+        task = ledger["dispatches"].get(args.task)
+        if not task:
+            return fail(f"Unknown Task-ID: {args.task}")
 
-    cur = task["status"]
-    nxt = args.status
-    if nxt not in ALLOWED_MARK_TRANSITIONS.get(cur, set()):
-        return fail(f"Illegal status transition for `{args.task}`: `{cur}` -> `{nxt}`.")
+        cur = task["status"]
+        nxt = args.status
+        if nxt not in ALLOWED_MARK_TRANSITIONS.get(cur, set()):
+            return fail(f"Illegal status transition for `{args.task}`: `{cur}` -> `{nxt}`.")
 
-    if cur == "COLLECTED" and nxt == "COLLECTED":
-        if args.deliverable and not task.get("deliverable"):
+        if cur == "COLLECTED" and nxt == "COLLECTED":
+            if args.deliverable and not task.get("deliverable"):
+                task["deliverable"] = args.deliverable
+                save_ledger(project, ledger)
+            print(f"Task {args.task} already COLLECTED (no-op).")
+            return 0
+
+        if nxt in ("PENDING_COLLECTION", "COLLECTED") and not args.skip_guard_check:
+            violations = verify_snapshot_guards(project, task)
+            if violations:
+                return fail("Protected-file guard violation detected:\n  - " + "\n  - ".join(violations))
+
+        task["status"] = nxt
+        if args.deliverable:
             task["deliverable"] = args.deliverable
+        task["updated_at"] = utc_now()
+
+        if cur == "PLANNED" and nxt == "IN_PROGRESS":
+            ledger["current_position"] = f"NODE_RUNNING:{task['node']}"
             save_ledger(project, ledger)
-        print(f"Task {args.task} already COLLECTED (no-op).")
-        return 0
+            task["guard_snapshots"] = snapshot_protected_files(
+                project,
+                task["node"],
+                ledger,
+                task.get("code_paths", []),
+                task.get("config_file") or None,
+            )
+            task["guard_violations"] = []
+            atomic_write_json(ledger_path(project), ledger)
+            print(f"Marked {args.task} -> {nxt}")
+            return 0
 
-    if nxt in ("PENDING_COLLECTION", "COLLECTED") and not args.skip_guard_check:
-        violations = verify_snapshot_guards(project, task)
-        if violations:
-            return fail("Protected-file guard violation detected:\n  - " + "\n  - ".join(violations))
-
-    task["status"] = nxt
-    if args.deliverable:
-        task["deliverable"] = args.deliverable
-    task["updated_at"] = utc_now()
-
-    if cur == "PLANNED" and nxt == "IN_PROGRESS":
-        ledger["current_position"] = f"NODE_RUNNING:{task['node']}"
+        if nxt == "COLLECTED":
+            ledger["current_position"] = "SELECTING"
+        elif nxt == "PENDING_COLLECTION":
+            ledger["current_position"] = f"PENDING_COLLECTION:{task['node']}"
         save_ledger(project, ledger)
-        # Re-snapshot preserving persisted code_paths and config_file
-        task["guard_snapshots"] = snapshot_protected_files(
-            project,
-            task["node"],
-            ledger,
-            task.get("code_paths", []),
-            task.get("config_file") or None,
-        )
-        task["guard_violations"] = []
-        atomic_write_json(ledger_path(project), ledger)
-        print(f"Marked {args.task} -> {nxt}")
-        return 0
-
-    if nxt == "COLLECTED":
-        ledger["current_position"] = "SELECTING"
-    elif nxt == "PENDING_COLLECTION":
-        ledger["current_position"] = f"PENDING_COLLECTION:{task['node']}"
-    save_ledger(project, ledger)
     print(f"Marked {args.task} -> {nxt}")
     return 0
 
 
 def cmd_record_t(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    ledger = load_ledger(project)
-    task = ledger["dispatches"].get(args.task)
-    _check_active_task(task, "gate-t", args.task)
+    with project_lock(project, shared=False):
+        ledger = load_ledger(project)
+        task = ledger["dispatches"].get(args.task)
+        _check_active_task(task, "gate-t", args.task)
 
-    target_id = validate_safe_id(args.target_id, "target-id")
-    if target_id != task.get("target_id"):
-        return fail(f"Target mismatch: task `{args.task}` was dispatched for `{task.get('target_id')}`, not `{target_id}`.")
-
-    violations = verify_snapshot_guards(project, task)
-    if violations:
-        return fail("Protected-file guard violation before recording gate-t:\n  - " + "\n  - ".join(violations))
-
-    diagnostics = load_json_file(Path(args.diagnostics_json))
-    if not isinstance(diagnostics, dict):
-        return fail("`--diagnostics-json` must be a JSON object.")
-
-    r = int(task.get("rereview_round", 0))
-    existing_thread = ledger["gate_t_threads"].get(target_id)
-    if existing_thread is None and r != 0:
-        return fail(f"Round mismatch: new `gate-t` thread `{target_id}` expects round 0, got {r}.")
-    if existing_thread is not None and r != int(existing_thread["last_round"]) + 1:
-        return fail(
-            f"Round mismatch for `{target_id}`: expected {int(existing_thread['last_round']) + 1}, got {r}."
-        )
-
-    if r == 0:
-        missing_diag = [k for k in T_REQUIRED_DIAGNOSTICS if not str(diagnostics.get(k, "")).strip()]
-        if missing_diag:
+        target_id = validate_safe_id(args.target_id, "target-id")
+        if target_id != task.get("target_id"):
             return fail(
-                "Gate T Round 0 MUST include all 4 mandatory non-blocking diagnostics; missing: "
-                + ", ".join(missing_diag)
+                f"Target mismatch: task `{args.task}` was dispatched for `{task.get('target_id')}`, not `{target_id}`."
             )
 
-    blocking: list[dict[str, Any]] = []
-    if args.blocking_json:
-        loaded = load_json_file(Path(args.blocking_json))
-        if not isinstance(loaded, list):
-            return fail("`--blocking-json` must be a JSON array.")
-        blocking = loaded
+        violations = verify_snapshot_guards(project, task)
+        if violations:
+            return fail("Protected-file guard violation before recording gate-t:\n  - " + "\n  - ".join(violations))
 
-    if args.verdict == "REJECT":
-        if not blocking:
-            return fail("Gate T `REJECT` requires at least one verifiable hard-flaw item in `--blocking-json`.")
-        for idx, item in enumerate(blocking):
-            if not isinstance(item, dict):
-                return fail(f"Blocking item #{idx + 1} must be a JSON object.")
-            cat = item.get("category")
-            if cat not in T_BLOCKING_CATEGORIES:
+        diagnostics = load_json_file(Path(args.diagnostics_json), schema_name="t-diagnostics")
+        if not isinstance(diagnostics, dict):
+            return fail("`--diagnostics-json` must be a JSON object. Hint: run `ltro.py schema t-diagnostics`.")
+
+        r = int(task.get("rereview_round", 0))
+        existing_thread = ledger["gate_t_threads"].get(target_id)
+        if existing_thread is None and r != 0:
+            return fail(f"Round mismatch: new `gate-t` thread `{target_id}` expects round 0, got {r}.")
+        if existing_thread is not None and r != int(existing_thread["last_round"]) + 1:
+            return fail(
+                f"Round mismatch for `{target_id}`: expected {int(existing_thread['last_round']) + 1}, got {r}."
+            )
+
+        if r == 0:
+            missing_diag = [k for k in T_REQUIRED_DIAGNOSTICS if not _is_nonempty_str(diagnostics.get(k))]
+            if missing_diag:
                 return fail(
-                    f"Blocking item #{idx + 1} has invalid category `{cat}`. "
-                    f"Allowed hard-flaw categories ONLY: {', '.join(T_BLOCKING_CATEGORIES)} "
-                    "(never reject on motivation, novelty, or unexhausted competing explanations)."
+                    "Gate T Round 0 MUST include all 4 mandatory non-blocking diagnostics (non-empty strings); missing: "
+                    + ", ".join(missing_diag)
+                    + ". Hint: run `ltro.py schema t-diagnostics`."
                 )
-            if not str(item.get("location", "")).strip() or not str(item.get("fix", "")).strip():
-                return fail(f"Blocking item #{idx + 1} must include both `location` and minimal `fix`.")
-    elif blocking:
-        return fail("Gate T `ACCEPT` cannot include non-empty `--blocking-json`.")
+        else:
+            for k, v in diagnostics.items():
+                if k in T_REQUIRED_DIAGNOSTICS and not _is_nonempty_str(v):
+                    return fail(
+                        f"Diagnostic `{k}` must be a non-empty string. Hint: run `ltro.py schema t-diagnostics`."
+                    )
 
-    thread = ledger["gate_t_threads"].setdefault(
-        target_id,
-        {"target_id": target_id, "rounds": [], "latest_diagnostics": {}, "status": "OPEN_RE_REVIEW", "last_round": 0},
-    )
-    merged_diag = dict(thread.get("latest_diagnostics", {}))
-    for k, v in diagnostics.items():
-        if str(v).strip():
-            merged_diag[k] = v
+        blocking: list[dict[str, Any]] = []
+        if args.blocking_json:
+            loaded = load_json_file(Path(args.blocking_json), schema_name="t-blocking")
+            if not isinstance(loaded, list):
+                return fail("`--blocking-json` must be a JSON array. Hint: run `ltro.py schema t-blocking`.")
+            blocking = loaded
 
-    receipt_path = project / "gates" / "t" / f"{target_id}-r{r}.json"
-    receipt = {
-        "task_id": args.task,
-        "target_id": target_id,
-        "round": r,
-        "verdict": args.verdict,
-        "blocking": blocking,
-        "diagnostics_delta": diagnostics,
-        "diagnostics_merged": merged_diag,
-        "verification_targets": args.targets or "",
-        "reviewer_model": args.reviewer_model or "unspecified",
-        "artifact": args.artifact or "",
-        "timestamp": utc_now(),
-    }
-    atomic_write_json(receipt_path, receipt)
+        if args.verdict == "REJECT":
+            if not blocking:
+                return fail(
+                    "Gate T `REJECT` requires at least one verifiable hard-flaw item in `--blocking-json`. "
+                    "Hint: run `ltro.py schema t-blocking`."
+                )
+            for idx, item in enumerate(blocking):
+                if not isinstance(item, dict):
+                    return fail(
+                        f"Blocking item #{idx + 1} must be a JSON object. Hint: run `ltro.py schema t-blocking`."
+                    )
+                cat = item.get("category")
+                if cat not in T_BLOCKING_CATEGORIES:
+                    return fail(
+                        f"Blocking item #{idx + 1} has invalid category `{cat}`. "
+                        f"Allowed hard-flaw categories ONLY: {', '.join(T_BLOCKING_CATEGORIES)} "
+                        "(never reject on motivation, novelty, or unexhausted competing explanations). "
+                        "Hint: run `ltro.py schema t-blocking`."
+                    )
+                if not _is_nonempty_str(item.get("location")) or not _is_nonempty_str(item.get("fix")):
+                    return fail(
+                        f"Blocking item #{idx + 1} must include non-empty string `location` and minimal `fix`. "
+                        "Hint: run `ltro.py schema t-blocking`."
+                    )
+        elif blocking:
+            return fail("Gate T `ACCEPT` cannot include non-empty `--blocking-json`.")
 
-    thread["rounds"].append(str(receipt_path.relative_to(project).as_posix()))
-    thread["latest_diagnostics"] = merged_diag
-    thread["last_round"] = r
-    thread["last_blocking"] = blocking
-    if args.verdict == "ACCEPT":
-        thread["status"] = "ACCEPTED"
-    elif r >= MAX_REREVIEW_ROUNDS:
-        thread["status"] = "EXHAUSTED_NEEDS_ACTION"
-    else:
-        thread["status"] = "OPEN_RE_REVIEW"
+        thread = ledger["gate_t_threads"].setdefault(
+            target_id,
+            {"target_id": target_id, "rounds": [], "latest_diagnostics": {}, "status": "OPEN_RE_REVIEW", "last_round": 0},
+        )
+        merged_diag = dict(thread.get("latest_diagnostics", {}))
+        for k, v in diagnostics.items():
+            if _is_nonempty_str(v):
+                merged_diag[k] = v
 
-    task["status"] = "COLLECTED"
-    task["deliverable"] = str(receipt_path.relative_to(project).as_posix())
-    ledger["current_position"] = "SELECTING"
-    save_ledger(project, ledger)
+        receipt_path = project / "gates" / "t" / f"{target_id}-r{r}.json"
+        receipt = {
+            "task_id": args.task,
+            "target_id": target_id,
+            "round": r,
+            "verdict": args.verdict,
+            "blocking": blocking,
+            "diagnostics_delta": diagnostics,
+            "diagnostics_merged": merged_diag,
+            "verification_targets": args.targets or "",
+            "reviewer_model": args.reviewer_model or "unspecified",
+            "artifact": args.artifact or "",
+            "timestamp": utc_now(),
+        }
+        atomic_write_json(receipt_path, receipt)
+
+        thread["rounds"].append(str(receipt_path.relative_to(project).as_posix()))
+        thread["latest_diagnostics"] = merged_diag
+        thread["last_round"] = r
+        thread["last_blocking"] = blocking
+        if args.verdict == "ACCEPT":
+            thread["status"] = "ACCEPTED"
+        elif r >= MAX_REREVIEW_ROUNDS:
+            thread["status"] = "EXHAUSTED_NEEDS_ACTION"
+        else:
+            thread["status"] = "OPEN_RE_REVIEW"
+
+        task["status"] = "COLLECTED"
+        task["deliverable"] = str(receipt_path.relative_to(project).as_posix())
+        ledger["current_position"] = "SELECTING"
+        save_ledger(project, ledger)
     print(f"Recorded Gate T `{target_id}` round {r}/{MAX_REREVIEW_ROUNDS} -> {args.verdict} (thread={thread['status']})")
     return 0
 
 
 def cmd_downgrade_t(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    ledger = load_ledger(project)
-    target_id = validate_safe_id(args.target_id, "target-id")
-    th = ledger["gate_t_threads"].get(target_id)
-    if not th:
-        return fail(f"Unknown Gate T target: {target_id}")
-    new_status = "DOWNGRADED_EMPIRICAL" if args.action == "empirical_trial" else "ARCHIVED_PIVOT"
-    th["status"] = new_status
-    th["downgrade_reason"] = args.reason.strip()
-    save_ledger(project, ledger)
+    with project_lock(project, shared=False):
+        ledger = load_ledger(project)
+        if ledger["program_status"] != "ACTIVE":
+            return fail(f"Program is closed (`{ledger['program_status']}`); cannot downgrade Gate T thread.")
+        target_id = validate_safe_id(args.target_id, "target-id")
+        th = ledger["gate_t_threads"].get(target_id)
+        if not th:
+            return fail(f"Unknown Gate T target: {target_id}")
+        if th["status"] not in ("OPEN_RE_REVIEW", "EXHAUSTED_NEEDS_ACTION"):
+            return fail(
+                f"Cannot downgrade Gate T `{target_id}` with status `{th['status']}`; "
+                "only `OPEN_RE_REVIEW` or `EXHAUSTED_NEEDS_ACTION` threads may be downgraded or archived."
+            )
+        for existing in ledger["dispatches"].values():
+            if existing["node"] == "gate-t" and existing.get("target_id") == target_id and existing["status"] != "COLLECTED":
+                return fail(
+                    f"Cannot downgrade Gate T `{target_id}` while dispatch `{existing['task_id']}` is still `{existing['status']}`."
+                )
+        new_status = "DOWNGRADED_EMPIRICAL" if args.action == "empirical_trial" else "ARCHIVED_PIVOT"
+        th["status"] = new_status
+        th["downgrade_reason"] = args.reason.strip()
+        save_ledger(project, ledger)
     print(f"Gate T `{target_id}` -> {new_status}")
     return 0
 
 
 def cmd_record_e(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    ledger = load_ledger(project)
-    task = ledger["dispatches"].get(args.task)
-    _check_active_task(task, "gate-e", args.task)
+    with project_lock(project, shared=False):
+        ledger = load_ledger(project)
+        task = ledger["dispatches"].get(args.task)
+        _check_active_task(task, "gate-e", args.task)
 
-    target_id = validate_safe_id(args.target_id, "target-id")
-    if target_id != task.get("target_id"):
-        return fail(f"Target mismatch: task `{args.task}` was dispatched for `{task.get('target_id')}`, not `{target_id}`.")
-    if args.level != task.get("e_level"):
-        return fail(f"Level mismatch: task `{args.task}` was dispatched for `{task.get('e_level')}`, not `{args.level}`.")
+        target_id = validate_safe_id(args.target_id, "target-id")
+        if target_id != task.get("target_id"):
+            return fail(
+                f"Target mismatch: task `{args.task}` was dispatched for `{task.get('target_id')}`, not `{target_id}`."
+            )
+        if args.level != task.get("e_level"):
+            return fail(f"Level mismatch: task `{args.task}` was dispatched for `{task.get('e_level')}`, not `{args.level}`.")
 
-    violations = verify_snapshot_guards(project, task)
-    if violations:
-        return fail(
-            "Gate E violated independence by mutating protected code/state files:\n  - "
-            + "\n  - ".join(violations)
+        violations = verify_snapshot_guards(project, task)
+        if violations:
+            return fail(
+                "Gate E violated independence by mutating protected code/state files:\n  - "
+                + "\n  - ".join(violations)
+            )
+
+        r = int(task.get("rereview_round", 0))
+        existing_thread = ledger["gate_e_threads"].get(target_id)
+        if existing_thread is None and r != 0:
+            return fail(f"Round mismatch: new `gate-e` thread `{target_id}` expects round 0, got {r}.")
+        if existing_thread is not None and r != int(existing_thread["last_round"]) + 1:
+            return fail(
+                f"Round mismatch for `{target_id}`: expected {int(existing_thread['last_round']) + 1}, got {r}."
+            )
+
+        seed_keys = _parse_seed_keys_arg(args.seed_keys) or list(DEFAULT_SEED_KEYS)
+        fp = compute_e_fingerprint(
+            project,
+            args.code_paths or [],
+            args.config_file,
+            seed_keys,
+            args.data_ref,
+            args.eval_ref,
+            require_code_paths=True,
         )
 
-    r = int(task.get("rereview_round", 0))
-    existing_thread = ledger["gate_e_threads"].get(target_id)
-    if existing_thread is None and r != 0:
-        return fail(f"Round mismatch: new `gate-e` thread `{target_id}` expects round 0, got {r}.")
-    if existing_thread is not None and r != int(existing_thread["last_round"]) + 1:
-        return fail(
-            f"Round mismatch for `{target_id}`: expected {int(existing_thread['last_round']) + 1}, got {r}."
+        snaps = task.get("guard_snapshots", {})
+        unguarded = [f for f in fp["code_files"] if f not in snaps]
+        if fp["config_file"] and fp["config_file"] not in snaps:
+            unguarded.append(fp["config_file"])
+        if unguarded:
+            return fail("Recorded files were not guarded in the `gate-e` dispatch snapshot: " + ", ".join(unguarded))
+
+        blocking: list[dict[str, Any]] = []
+        if args.blocking_json:
+            loaded = load_json_file(Path(args.blocking_json), schema_name="e-blocking")
+            if not isinstance(loaded, list):
+                return fail("`--blocking-json` must be a JSON array. Hint: run `ltro.py schema e-blocking`.")
+            blocking = loaded
+
+        if args.verdict == "REJECT":
+            if not blocking:
+                return fail(
+                    "Gate E `REJECT` requires at least one reproducible failing case in `--blocking-json`. "
+                    "Hint: run `ltro.py schema e-blocking`."
+                )
+            for idx, item in enumerate(blocking):
+                if not isinstance(item, dict):
+                    return fail(
+                        f"Blocking item #{idx + 1} must be a JSON object. Hint: run `ltro.py schema e-blocking`."
+                    )
+                if not _is_nonempty_str(item.get("case")) or not _is_nonempty_str(item.get("detail")):
+                    return fail(
+                        f"Blocking item #{idx + 1} must include non-empty string `case` and `detail`. "
+                        "Hint: run `ltro.py schema e-blocking`."
+                    )
+        elif blocking:
+            return fail("Gate E `ACCEPT` cannot include non-empty `--blocking-json`.")
+
+        thread = ledger["gate_e_threads"].setdefault(
+            target_id,
+            {"target_id": target_id, "level": args.level, "rounds": [], "status": "OPEN_RE_REVIEW", "last_round": 0},
         )
 
-    seed_keys = _parse_seed_keys_arg(args.seed_keys) or list(DEFAULT_SEED_KEYS)
-    fp = compute_e_fingerprint(
-        project,
-        args.code_paths or [],
-        args.config_file,
-        seed_keys,
-        args.data_ref,
-        args.eval_ref,
-        require_code_paths=True,
-    )
+        e_accept_id = ""
+        if args.verdict == "ACCEPT":
+            e_accept_id = next_id(ledger, "e_accept", "E")
 
-    # Every recorded code/config file MUST have been snapshotted by the gate-e dispatch
-    snaps = task.get("guard_snapshots", {})
-    unguarded = [f for f in fp["code_files"] if f not in snaps]
-    if fp["config_file"] and fp["config_file"] not in snaps:
-        unguarded.append(fp["config_file"])
-    if unguarded:
-        return fail(
-            "Recorded files were not guarded in the `gate-e` dispatch snapshot: " + ", ".join(unguarded)
-        )
-
-    blocking: list[dict[str, Any]] = []
-    if args.blocking_json:
-        loaded = load_json_file(Path(args.blocking_json))
-        if not isinstance(loaded, list):
-            return fail("`--blocking-json` must be a JSON array.")
-        blocking = loaded
-
-    if args.verdict == "REJECT":
-        if not blocking:
-            return fail("Gate E `REJECT` requires at least one reproducible failing case in `--blocking-json`.")
-        for idx, item in enumerate(blocking):
-            if not isinstance(item, dict):
-                return fail(f"Blocking item #{idx + 1} must be a JSON object.")
-            if not str(item.get("case", "")).strip() or not str(item.get("detail", "")).strip():
-                return fail(f"Blocking item #{idx + 1} must include both `case` and `detail`.")
-    elif blocking:
-        return fail("Gate E `ACCEPT` cannot include non-empty `--blocking-json`.")
-
-    thread = ledger["gate_e_threads"].setdefault(
-        target_id,
-        {"target_id": target_id, "level": args.level, "rounds": [], "status": "OPEN_RE_REVIEW", "last_round": 0},
-    )
-
-    e_accept_id = ""
-    if args.verdict == "ACCEPT":
-        e_accept_id = next_id(ledger, "e_accept", "E")
-
-    receipt_path = project / "gates" / "e" / f"{target_id}-r{r}.json"
-    receipt = {
-        "task_id": args.task,
-        "target_id": target_id,
-        "e_accept_id": e_accept_id,
-        "level": args.level,
-        "round": r,
-        "verdict": args.verdict,
-        "slice": args.slice.strip(),
-        "fingerprint": fp,
-        "evidence": args.evidence.strip(),
-        "blocking": blocking,
-        "advisory": args.advisory or "",
-        "reviewer_model": args.reviewer_model or "unspecified",
-        "timestamp": utc_now(),
-    }
-    atomic_write_json(receipt_path, receipt)
-
-    thread["rounds"].append(str(receipt_path.relative_to(project).as_posix()))
-    thread["last_round"] = r
-    thread["last_blocking"] = blocking
-    if args.verdict == "ACCEPT":
-        thread["status"] = "ACCEPTED"
-        ledger["e_accepts"][e_accept_id] = {
-            "e_accept_id": e_accept_id,
+        receipt_path = project / "gates" / "e" / f"{target_id}-r{r}.json"
+        receipt = {
+            "task_id": args.task,
             "target_id": target_id,
+            "e_accept_id": e_accept_id,
             "level": args.level,
-            "status": "VALID",
+            "round": r,
+            "verdict": args.verdict,
             "slice": args.slice.strip(),
             "fingerprint": fp,
-            "receipt_path": str(receipt_path.relative_to(project).as_posix()),
+            "evidence": args.evidence.strip(),
+            "blocking": blocking,
+            "advisory": args.advisory or "",
+            "reviewer_model": args.reviewer_model or "unspecified",
             "timestamp": utc_now(),
         }
-    elif r >= MAX_REREVIEW_ROUNDS:
-        thread["status"] = "EXHAUSTED_MUST_ROLLBACK"
-    else:
-        thread["status"] = "OPEN_RE_REVIEW"
+        atomic_write_json(receipt_path, receipt)
 
-    task["status"] = "COLLECTED"
-    task["deliverable"] = str(receipt_path.relative_to(project).as_posix())
-    ledger["current_position"] = "SELECTING"
-    save_ledger(project, ledger)
+        thread["rounds"].append(str(receipt_path.relative_to(project).as_posix()))
+        thread["last_round"] = r
+        thread["last_blocking"] = blocking
+        if args.verdict == "ACCEPT":
+            thread["status"] = "ACCEPTED"
+            ledger["e_accepts"][e_accept_id] = {
+                "e_accept_id": e_accept_id,
+                "target_id": target_id,
+                "level": args.level,
+                "status": "VALID",
+                "slice": args.slice.strip(),
+                "fingerprint": fp,
+                "receipt_path": str(receipt_path.relative_to(project).as_posix()),
+                "timestamp": utc_now(),
+            }
+        elif r >= MAX_REREVIEW_ROUNDS:
+            thread["status"] = "EXHAUSTED_MUST_ROLLBACK"
+        else:
+            thread["status"] = "OPEN_RE_REVIEW"
+
+        task["status"] = "COLLECTED"
+        task["deliverable"] = str(receipt_path.relative_to(project).as_posix())
+        ledger["current_position"] = "SELECTING"
+        save_ledger(project, ledger)
     suffix = f" -> issued `{e_accept_id}`" if e_accept_id else f" (thread={thread['status']})"
     print(f"Recorded Gate E `{target_id}` ({args.level}) round {r}/{MAX_REREVIEW_ROUNDS}: {args.verdict}{suffix}")
     return 0
@@ -1263,19 +1710,20 @@ def cmd_record_e(args: argparse.Namespace) -> int:
 
 def cmd_check_e(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    ledger = load_ledger(project)
     seed_keys = _parse_seed_keys_arg(args.seed_keys)
-    ok, msg, _ = check_e_coverage(
-        project,
-        ledger,
-        args.e_accept_id,
-        args.required_level,
-        args.code_paths or [],
-        args.config_file,
-        seed_keys,
-        args.data_ref,
-        args.eval_ref,
-    )
+    with project_lock(project, shared=True):
+        ledger = load_ledger(project)
+        ok, msg, _ = check_e_coverage(
+            project,
+            ledger,
+            args.e_accept_id,
+            args.required_level,
+            args.code_paths or [],
+            args.config_file,
+            seed_keys,
+            args.data_ref,
+            args.eval_ref,
+        )
     if not ok:
         return fail(msg)
     print(f"[OK] {msg}")
@@ -1284,216 +1732,216 @@ def cmd_check_e(args: argparse.Namespace) -> int:
 
 def cmd_revoke_e(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    ledger = load_ledger(project)
-    rec = ledger["e_accepts"].get(args.e_accept_id)
-    if not rec:
-        return fail(f"Unknown Gate E ACCEPT id: {args.e_accept_id}")
-    if rec["status"] == "REVOKED":
-        return fail(f"Gate E ACCEPT `{args.e_accept_id}` is already REVOKED.")
+    with project_lock(project, shared=False):
+        ledger = load_ledger(project)
+        rec = ledger["e_accepts"].get(args.e_accept_id)
+        if not rec:
+            return fail(f"Unknown Gate E ACCEPT id: {args.e_accept_id}")
+        if rec["status"] == "REVOKED":
+            return fail(f"Gate E ACCEPT `{args.e_accept_id}` is already REVOKED.")
 
-    rec["status"] = "REVOKED"
-    rec["revoked_reason"] = args.reason.strip()
-    rec["revoked_evidence"] = args.evidence.strip()
-    rec["revoked_at"] = utc_now()
+        rec["status"] = "REVOKED"
+        rec["revoked_reason"] = args.reason.strip()
+        rec["revoked_evidence"] = args.evidence.strip()
+        rec["revoked_at"] = utc_now()
 
-    th = ledger["gate_e_threads"].get(rec.get("target_id", ""))
-    if th and th.get("status") == "ACCEPTED":
-        th["status"] = "REVOKED"
+        th = ledger["gate_e_threads"].get(rec.get("target_id", ""))
+        if th and th.get("status") == "ACCEPTED":
+            th["status"] = "REVOKED"
 
-    inv_runs: list[str] = []
-    affected_holdouts: set[str] = set()
-    for run_id, r in ledger["runs"].items():
-        if r.get("e_accept_id") == args.e_accept_id:
-            r["invalidated"] = True
-            r["invalidated_by"] = args.e_accept_id
-            inv_runs.append(run_id)
-            if r.get("is_holdout") and r.get("holdout_split"):
-                affected_holdouts.add(r["holdout_split"])
+        inv_runs: list[str] = []
+        affected_holdouts: set[str] = set()
+        for run_id, r in ledger["runs"].items():
+            if r.get("e_accept_id") == args.e_accept_id:
+                r["invalidated"] = True
+                r["invalidated_by"] = args.e_accept_id
+                inv_runs.append(run_id)
+                if r.get("is_holdout") and r.get("holdout_split"):
+                    affected_holdouts.add(r["holdout_split"])
 
-    inv_findings: list[str] = []
-    for f in ledger["findings"]:
-        if f.get("linked_e_accept") == args.e_accept_id or (
-            f.get("linked_run") and f.get("linked_run") in inv_runs
-        ):
-            f["invalidated"] = True
-            f["invalidated_by"] = args.e_accept_id
-            inv_findings.append(f["finding_id"])
+        inv_findings: list[str] = []
+        for f in ledger["findings"]:
+            if f.get("linked_e_accept") == args.e_accept_id or (
+                f.get("linked_run") and f.get("linked_run") in inv_runs
+            ):
+                f["invalidated"] = True
+                f["invalidated_by"] = args.e_accept_id
+                inv_findings.append(f["finding_id"])
 
-    inv_freezes: list[str] = []
-    for fid, fr in ledger["freezes"].items():
-        if fr.get("e_accept_id") == args.e_accept_id or fr.get("benchmark_run_id") in inv_runs:
-            fr["invalidated"] = True
-            fr["invalidated_by"] = args.e_accept_id
-            inv_freezes.append(fid)
+        inv_freezes: list[str] = []
+        for fid, fr in ledger["freezes"].items():
+            if fr.get("e_accept_id") == args.e_accept_id or fr.get("benchmark_run_id") in inv_runs:
+                fr["invalidated"] = True
+                fr["invalidated_by"] = args.e_accept_id
+                inv_freezes.append(fid)
 
-    inv_gate_f: list[str] = []
-    evaluated_splits: set[str] = set()
-    for gfid, gv in ledger["gate_f_verdicts"].items():
-        fr = ledger["freezes"].get(gv.get("freeze_id", ""), {})
-        if fr.get("holdout_split"):
-            evaluated_splits.add(fr["holdout_split"])
-        if gv.get("freeze_id") in inv_freezes:
-            gv["invalidated"] = True
-            gv["invalidated_by"] = args.e_accept_id
-            inv_gate_f.append(gfid)
-            if ledger.get("delivered_gate_f_id") == gfid:
-                ledger["program_status"] = "ACTIVE"
-                ledger["delivered_gate_f_id"] = ""
-                ledger["current_position"] = "SELECTING"
+        inv_gate_f: list[str] = []
+        evaluated_splits: set[str] = set()
+        for gfid, gv in ledger["gate_f_verdicts"].items():
+            fr = ledger["freezes"].get(gv.get("freeze_id", ""), {})
+            if fr.get("holdout_split"):
+                evaluated_splits.add(fr["holdout_split"])
+            if gv.get("freeze_id") in inv_freezes:
+                gv["invalidated"] = True
+                gv["invalidated_by"] = args.e_accept_id
+                inv_gate_f.append(gfid)
+                if ledger.get("delivered_gate_f_id") == gfid:
+                    ledger["program_status"] = "ACTIVE"
+                    ledger["delivered_gate_f_id"] = ""
+                    ledger["current_position"] = "SELECTING"
 
-    # Reconcile holdout splits affected by invalidated runs
-    for split in affected_holdouts:
-        sp = ledger["holdout_splits"].get(split)
-        if not sp or sp["status"] == "DOWNGRADED_TO_EXPLORE":
-            continue
-        if split in evaluated_splits:
-            sp["status"] = "DOWNGRADED_TO_EXPLORE"
-            sp["note"] = f"Downgraded after Gate E `{args.e_accept_id}` revocation (post-Gate-F)"
-        else:
-            sp["status"] = "FRESH"
-            sp["sealed_path"] = ""
-            sp["note"] = f"Reset to FRESH after pre-Gate-F revocation of `{args.e_accept_id}`"
+        for split in affected_holdouts:
+            sp = ledger["holdout_splits"].get(split)
+            if not sp or sp["status"] == "DOWNGRADED_TO_EXPLORE":
+                continue
+            if split in evaluated_splits:
+                sp["status"] = "DOWNGRADED_TO_EXPLORE"
+                sp["note"] = f"Downgraded after Gate E `{args.e_accept_id}` revocation (post-Gate-F)"
+            else:
+                sp["status"] = "FRESH"
+                sp["sealed_path"] = ""
+                sp["note"] = f"Reset to FRESH after pre-Gate-F revocation of `{args.e_accept_id}`"
 
-    msg = (
-        f"Revoked {args.e_accept_id}: {args.reason.strip()} | "
-        f"invalidated runs={inv_runs or 'none'}, findings={inv_findings or 'none'}, "
-        f"freezes={inv_freezes or 'none'}, gate-f={inv_gate_f or 'none'}"
-    )
-    ledger.setdefault("alerts", []).append({"timestamp": utc_now(), "message": msg})
+        msg = (
+            f"Revoked {args.e_accept_id}: {args.reason.strip()} | "
+            f"invalidated runs={inv_runs or 'none'}, findings={inv_findings or 'none'}, "
+            f"freezes={inv_freezes or 'none'}, gate-f={inv_gate_f or 'none'}"
+        )
+        ledger.setdefault("alerts", []).append({"timestamp": utc_now(), "message": msg})
 
-    fid = next_id(ledger, "finding", "F")
-    ledger["findings"].append(
-        {
-            "finding_id": fid,
-            "source": "revoke-e",
-            "target": args.e_accept_id,
-            "kind": "invalidation",
-            "expectation": "Previously accepted implementation",
-            "observation": msg,
-            "strength": "local_empirical",
-            "status": "CONFLICTED",
-            "evidence_path": args.evidence.strip(),
-            "invalidated": False,
-            "timestamp": utc_now(),
-        }
-    )
-    append_findings_line(
-        project,
-        ledger,
-        fid,
-        "revoke-e",
-        args.e_accept_id,
-        "invalidation",
-        "Previously accepted implementation",
-        msg,
-        "local_empirical",
-        "CONFLICTED",
-        args.evidence.strip(),
-    )
-
-    save_ledger(project, ledger)
+        fid = next_id(ledger, "finding", "F")
+        ledger["findings"].append(
+            {
+                "finding_id": fid,
+                "source": "revoke-e",
+                "target": args.e_accept_id,
+                "kind": "invalidation",
+                "expectation": "Previously accepted implementation",
+                "observation": msg,
+                "strength": "local_empirical",
+                "status": "CONFLICTED",
+                "evidence_path": args.evidence.strip(),
+                "invalidated": False,
+                "timestamp": utc_now(),
+            }
+        )
+        append_findings_line(
+            project,
+            ledger,
+            fid,
+            "revoke-e",
+            args.e_accept_id,
+            "invalidation",
+            "Previously accepted implementation",
+            msg,
+            "local_empirical",
+            "CONFLICTED",
+            args.evidence.strip(),
+        )
+        save_ledger(project, ledger)
     print(f"[REVOKED] {msg}")
     return 0
 
 
 def cmd_record_run(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    ledger = load_ledger(project)
-    task = ledger["dispatches"].get(args.task)
-    _check_active_task(task, "experiment", args.task)
+    with project_lock(project, shared=False):
+        ledger = load_ledger(project)
+        task = ledger["dispatches"].get(args.task)
+        _check_active_task(task, "experiment", args.task)
 
-    run_id = validate_safe_id(args.run_id, "run-id")
-    if run_id in ledger["runs"]:
-        return fail(f"Duplicate `--run-id`: `{run_id}` already exists.")
+        run_id = validate_safe_id(args.run_id, "run-id")
+        if run_id in ledger["runs"]:
+            return fail(f"Duplicate `--run-id`: `{run_id}` already exists.")
 
-    violations = verify_snapshot_guards(project, task)
-    if violations:
-        return fail(
-            "Experiment runner mutated protected code/state files (zero hot-fixing rail):\n  - "
-            + "\n  - ".join(violations)
-        )
-
-    task_split = task.get("holdout_split", "")
-    arg_split = validate_safe_id(args.holdout_split, "holdout-split") if args.holdout_split else ""
-    if task.get("re_analysis_only"):
-        if arg_split or args.e_accept_id:
-            return fail("`re-analysis-only` task cannot attach `--holdout-split` or `--e-accept-id`.")
-    else:
-        if arg_split and arg_split != task_split:
+        violations = verify_snapshot_guards(project, task)
+        if violations:
             return fail(
-                f"Holdout split mismatch: task `{args.task}` was dispatched for `{task_split or 'dev'}`, not `{arg_split}`."
-            )
-        if args.e_accept_id and args.e_accept_id != task.get("e_accept_id", ""):
-            return fail(
-                f"E-ACCEPT mismatch: task `{args.task}` was dispatched with `{task.get('e_accept_id')}`, not `{args.e_accept_id}`."
+                "Experiment runner mutated protected code/state files (zero hot-fixing rail):\n  - "
+                + "\n  - ".join(violations)
             )
 
-    split = task_split
-    is_holdout = bool(split or task["intent"] == "final-gate")
-    sealed_path_rel = ""
+        task_split = task.get("holdout_split", "")
+        arg_split = validate_safe_id(args.holdout_split, "holdout-split") if args.holdout_split else ""
+        if task.get("re_analysis_only"):
+            if arg_split or args.e_accept_id:
+                return fail("`re-analysis-only` task cannot attach `--holdout-split` or `--e-accept-id`.")
+        else:
+            if arg_split and arg_split != task_split:
+                return fail(
+                    f"Holdout split mismatch: task `{args.task}` was dispatched for `{task_split or 'dev'}`, not `{arg_split}`."
+                )
+            if args.e_accept_id and args.e_accept_id != task.get("e_accept_id", ""):
+                return fail(
+                    f"E-ACCEPT mismatch: task `{args.task}` was dispatched with `{task.get('e_accept_id')}`, not `{args.e_accept_id}`."
+                )
 
-    if is_holdout:
-        if not split:
-            return fail("Holdout / `final-gate` runs require a dispatched `--holdout-split`.")
-        sp = ledger["holdout_splits"].get(split)
-        if not sp:
-            return fail(f"Unknown holdout split `{split}`.")
-        if sp["status"] == "DOWNGRADED_TO_EXPLORE":
-            return fail(f"Holdout split `{split}` is DOWNGRADED_TO_EXPLORE and cannot be sealed for Gate F.")
-        if args.summary:
-            return fail(
-                "Holdout sealing rail: do NOT pass `--summary` (scores/breakdowns) on holdout/`final-gate` runs. "
-                "Write outputs under `sealed-holdout/` and pass `--sealed-output` only."
+        split = task_split
+        is_holdout = bool(split or task["intent"] == "final-gate")
+        sealed_path_rel = ""
+
+        if is_holdout:
+            if not split:
+                return fail("Holdout / `final-gate` runs require a dispatched `--holdout-split`.")
+            sp = ledger["holdout_splits"].get(split)
+            if not sp:
+                return fail(f"Unknown holdout split `{split}`.")
+            if sp["status"] == "DOWNGRADED_TO_EXPLORE":
+                return fail(f"Holdout split `{split}` is DOWNGRADED_TO_EXPLORE and cannot be sealed for Gate F.")
+            if args.summary:
+                return fail(
+                    "Holdout sealing rail: do NOT pass `--summary` (scores/breakdowns) on holdout/`final-gate` runs. "
+                    "Write outputs under `sealed-holdout/` and pass `--sealed-output` only."
+                )
+            if args.status == "COMPLETED":
+                if not args.sealed_output:
+                    return fail("Completed holdout/`final-gate` runs require `--sealed-output <path inside sealed-holdout/>`.")
+                sealed_abs = ensure_inside_sealed_holdout(project, args.sealed_output)
+                if not sealed_abs.exists():
+                    return fail(f"Sealed holdout output does not exist on disk: {sealed_abs}")
+                sealed_path_rel = sealed_abs.relative_to(project.resolve()).as_posix()
+                sp["status"] = "SEALED"
+                sp["sealed_path"] = sealed_path_rel
+                sp["note"] = f"Sealed output from run `{run_id}` (COMPLETED)"
+            elif args.sealed_output:
+                sealed_abs = ensure_inside_sealed_holdout(project, args.sealed_output)
+                sealed_path_rel = sealed_abs.relative_to(project.resolve()).as_posix()
+
+        e_id = task.get("e_accept_id", "")
+        if not task.get("re_analysis_only"):
+            e_rec = ledger["e_accepts"].get(e_id)
+            if not e_rec or e_rec["status"] != "VALID":
+                return fail(f"Linked Gate E ACCEPT `{e_id}` is missing or not VALID.")
+
+        run_record = {
+            "run_id": run_id,
+            "task_id": args.task,
+            "e_accept_id": e_id,
+            "re_analysis_only": bool(task.get("re_analysis_only")),
+            "status": args.status,
+            "is_holdout": is_holdout,
+            "holdout_split": split,
+            "summary": "" if is_holdout else (args.summary or ""),
+            "artifact": sealed_path_rel if is_holdout else (args.artifact or ""),
+            "bug_flag": bool(args.status == "HALTED_BUG" or args.bug_note),
+            "bug_note": args.bug_note or "",
+            "invalidated": False,
+            "timestamp": utc_now(),
+        }
+        ledger["runs"][run_id] = run_record
+
+        if run_record["bug_flag"]:
+            ledger.setdefault("alerts", []).append(
+                {
+                    "timestamp": utc_now(),
+                    "message": f"Run `{run_id}` flagged suspected bug ({args.bug_note or args.status}); inspect and run `revoke-e` if confirmed.",
+                }
             )
-        if args.status == "COMPLETED":
-            if not args.sealed_output:
-                return fail("Completed holdout/`final-gate` runs require `--sealed-output <path inside sealed-holdout/>`.")
-            sealed_abs = ensure_inside_sealed_holdout(project, args.sealed_output)
-            if not sealed_abs.exists():
-                return fail(f"Sealed holdout output does not exist on disk: {sealed_abs}")
-            sealed_path_rel = sealed_abs.relative_to(project.resolve()).as_posix()
-            sp["status"] = "SEALED"
-            sp["sealed_path"] = sealed_path_rel
-            sp["note"] = f"Sealed output from run `{run_id}` (COMPLETED)"
-        elif args.sealed_output:
-            sealed_abs = ensure_inside_sealed_holdout(project, args.sealed_output)
-            sealed_path_rel = sealed_abs.relative_to(project.resolve()).as_posix()
 
-    e_id = task.get("e_accept_id", "")
-    if not task.get("re_analysis_only"):
-        e_rec = ledger["e_accepts"].get(e_id)
-        if not e_rec or e_rec["status"] != "VALID":
-            return fail(f"Linked Gate E ACCEPT `{e_id}` is missing or not VALID.")
-
-    run_record = {
-        "run_id": run_id,
-        "task_id": args.task,
-        "e_accept_id": e_id,
-        "re_analysis_only": bool(task.get("re_analysis_only")),
-        "status": args.status,
-        "is_holdout": is_holdout,
-        "holdout_split": split,
-        "summary": "" if is_holdout else (args.summary or ""),
-        "artifact": sealed_path_rel if is_holdout else (args.artifact or ""),
-        "bug_flag": bool(args.status == "HALTED_BUG" or args.bug_note),
-        "bug_note": args.bug_note or "",
-        "invalidated": False,
-        "timestamp": utc_now(),
-    }
-    ledger["runs"][run_id] = run_record
-
-    if run_record["bug_flag"]:
-        ledger.setdefault("alerts", []).append(
-            {
-                "timestamp": utc_now(),
-                "message": f"Run `{run_id}` flagged suspected bug ({args.bug_note or args.status}); inspect and run `revoke-e` if confirmed.",
-            }
-        )
-
-    task["status"] = "COLLECTED"
-    task["deliverable"] = run_record["artifact"] or run_id
-    ledger["current_position"] = "SELECTING"
-    save_ledger(project, ledger)
+        task["status"] = "COLLECTED"
+        task["deliverable"] = run_record["artifact"] or run_id
+        ledger["current_position"] = "SELECTING"
+        save_ledger(project, ledger)
     mode_tag = (
         f"SEALED holdout={split} -> {sealed_path_rel or 'none'}"
         if is_holdout
@@ -1505,355 +1953,480 @@ def cmd_record_run(args: argparse.Namespace) -> int:
 
 def cmd_downgrade_holdout(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    ledger = load_ledger(project)
-    split = validate_safe_id(args.split, "holdout-split")
-    sp = ledger["holdout_splits"].get(split)
-    if not sp:
-        return fail(f"Unknown holdout split: {split}")
-    sp["status"] = "DOWNGRADED_TO_EXPLORE"
-    sp["note"] = args.reason.strip()
+    with project_lock(project, shared=False):
+        ledger = load_ledger(project)
+        split = validate_safe_id(args.split, "holdout-split")
+        sp = ledger["holdout_splits"].get(split)
+        if not sp:
+            return fail(f"Unknown holdout split: {split}")
+        sp["status"] = "DOWNGRADED_TO_EXPLORE"
+        sp["note"] = args.reason.strip()
 
-    inv_freezes: list[str] = []
-    for fid, fr in ledger["freezes"].items():
-        if fr.get("holdout_split") == split:
-            fr["invalidated"] = True
-            fr["invalidated_by"] = f"downgrade-holdout:{split}"
-            inv_freezes.append(fid)
+        inv_freezes: list[str] = []
+        for fid, fr in ledger["freezes"].items():
+            if fr.get("holdout_split") == split:
+                fr["invalidated"] = True
+                fr["invalidated_by"] = f"downgrade-holdout:{split}"
+                inv_freezes.append(fid)
 
-    inv_gate_f: list[str] = []
-    for gfid, gv in ledger["gate_f_verdicts"].items():
-        if gv.get("freeze_id") in inv_freezes:
-            gv["invalidated"] = True
-            gv["invalidated_by"] = f"downgrade-holdout:{split}"
-            inv_gate_f.append(gfid)
-            if ledger.get("delivered_gate_f_id") == gfid:
-                ledger["program_status"] = "ACTIVE"
-                ledger["delivered_gate_f_id"] = ""
-                ledger["current_position"] = "SELECTING"
+        inv_gate_f: list[str] = []
+        for gfid, gv in ledger["gate_f_verdicts"].items():
+            if gv.get("freeze_id") in inv_freezes:
+                gv["invalidated"] = True
+                gv["invalidated_by"] = f"downgrade-holdout:{split}"
+                inv_gate_f.append(gfid)
+                if ledger.get("delivered_gate_f_id") == gfid:
+                    ledger["program_status"] = "ACTIVE"
+                    ledger["delivered_gate_f_id"] = ""
+                    ledger["current_position"] = "SELECTING"
 
-    fid = next_id(ledger, "finding", "F")
-    obs = (
-        f"Holdout split `{split}` downgraded to exploration data: {args.reason.strip()} "
-        f"(invalidated freezes={inv_freezes or 'none'}, gate-f={inv_gate_f or 'none'})"
-    )
-    ledger["findings"].append(
-        {
-            "finding_id": fid,
-            "source": "holdout-seal",
-            "target": f"holdout:{split}",
-            "kind": "holdout",
-            "expectation": "Independent holdout isolation",
-            "observation": obs,
-            "strength": "local_empirical",
-            "status": "CONFLICTED",
-            "evidence_path": sp.get("sealed_path") or "STATE.md",
-            "invalidated": False,
-            "timestamp": utc_now(),
-        }
-    )
-    append_findings_line(
-        project,
-        ledger,
-        fid,
-        "holdout-seal",
-        f"holdout:{split}",
-        "holdout",
-        "Independent holdout isolation",
-        obs,
-        "local_empirical",
-        "CONFLICTED",
-        sp.get("sealed_path") or "STATE.md",
-    )
-    save_ledger(project, ledger)
+        fid = next_id(ledger, "finding", "F")
+        obs = (
+            f"Holdout split `{split}` downgraded to exploration data: {args.reason.strip()} "
+            f"(invalidated freezes={inv_freezes or 'none'}, gate-f={inv_gate_f or 'none'})"
+        )
+        ledger["findings"].append(
+            {
+                "finding_id": fid,
+                "source": "holdout-seal",
+                "target": f"holdout:{split}",
+                "kind": "holdout",
+                "expectation": "Independent holdout isolation",
+                "observation": obs,
+                "strength": "local_empirical",
+                "status": "CONFLICTED",
+                "evidence_path": sp.get("sealed_path") or "STATE.md",
+                "invalidated": False,
+                "timestamp": utc_now(),
+            }
+        )
+        append_findings_line(
+            project,
+            ledger,
+            fid,
+            "holdout-seal",
+            f"holdout:{split}",
+            "holdout",
+            "Independent holdout isolation",
+            obs,
+            "local_empirical",
+            "CONFLICTED",
+            sp.get("sealed_path") or "STATE.md",
+        )
+        save_ledger(project, ledger)
     print(f"Downgraded holdout split `{split}` -> DOWNGRADED_TO_EXPLORE")
     return 0
 
 
 def cmd_freeze_f(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    ledger = load_ledger(project)
+    with project_lock(project, shared=False):
+        ledger = load_ledger(project)
 
-    freeze_id = validate_safe_id(args.freeze_id, "freeze-id")
-    if freeze_id in ledger["freezes"]:
-        return fail(f"Freeze `{freeze_id}` already exists and is immutable; create a new freeze-id.")
+        freeze_id = validate_safe_id(args.freeze_id, "freeze-id")
+        if freeze_id in ledger["freezes"]:
+            return fail(f"Freeze `{freeze_id}` already exists and is immutable; create a new freeze-id.")
 
-    run_id = validate_safe_id(args.benchmark_run_id, "benchmark-run-id")
-    split = validate_safe_id(args.holdout_split, "holdout-split")
+        run_id = validate_safe_id(args.benchmark_run_id, "benchmark-run-id")
+        split = validate_safe_id(args.holdout_split, "holdout-split")
 
-    e_rec = ledger["e_accepts"].get(args.e_accept_id)
-    if not e_rec or e_rec["status"] != "VALID" or e_rec["level"] != "FULL_E":
-        return fail(f"Gate F freeze requires a VALID `FULL_E` ACCEPT; got `{args.e_accept_id}`.")
+        e_rec = ledger["e_accepts"].get(args.e_accept_id)
+        if not e_rec or e_rec["status"] != "VALID" or e_rec["level"] != "FULL_E":
+            return fail(f"Gate F freeze requires a VALID `FULL_E` ACCEPT; got `{args.e_accept_id}`.")
 
-    run_rec = ledger["runs"].get(run_id)
-    if not run_rec or run_rec["status"] != "COMPLETED" or run_rec.get("invalidated"):
-        return fail(f"Benchmark run `{run_id}` must be COMPLETED and non-invalidated.")
-    if run_rec.get("re_analysis_only") or not run_rec.get("is_holdout"):
-        return fail(f"Benchmark run `{run_id}` is not a sealed holdout run (dev/re-analysis runs cannot freeze for Gate F).")
-    if run_rec.get("e_accept_id") != args.e_accept_id:
-        return fail(f"Benchmark run `{run_id}` used `{run_rec.get('e_accept_id')}`, not freeze `FULL_E` `{args.e_accept_id}`.")
-    if run_rec.get("holdout_split") != split:
-        return fail(f"Benchmark run `{run_id}` ran on `{run_rec.get('holdout_split')}`, not `{split}`.")
+        run_rec = ledger["runs"].get(run_id)
+        if not run_rec or run_rec["status"] != "COMPLETED" or run_rec.get("invalidated"):
+            return fail(f"Benchmark run `{run_id}` must be COMPLETED and non-invalidated.")
+        if run_rec.get("re_analysis_only") or not run_rec.get("is_holdout"):
+            return fail(f"Benchmark run `{run_id}` is not a sealed holdout run (dev/re-analysis runs cannot freeze for Gate F).")
+        if run_rec.get("e_accept_id") != args.e_accept_id:
+            return fail(f"Benchmark run `{run_id}` used `{run_rec.get('e_accept_id')}`, not freeze `FULL_E` `{args.e_accept_id}`.")
+        if run_rec.get("holdout_split") != split:
+            return fail(f"Benchmark run `{run_id}` ran on `{run_rec.get('holdout_split')}`, not `{split}`.")
 
-    sp = ledger["holdout_splits"].get(split)
-    if not sp:
-        return fail(f"Unknown holdout split `{split}`.")
-    if sp["status"] not in ("SEALED", "SEALED_REJECTED"):
-        return fail(
-            f"Holdout split `{split}` has status `{sp['status']}` (must be `SEALED` from a completed holdout run, "
-            "or `SEALED_REJECTED` for claim-narrowing only)."
-        )
-    if sp["status"] == "SEALED_REJECTED":
-        prev_fr = ledger["freezes"].get(sp.get("last_rejected_freeze", ""))
-        if not prev_fr or (
-            prev_fr["benchmark_run_id"] != run_id
-            or prev_fr["e_accept_id"] != args.e_accept_id
-            or prev_fr["candidate_ref"] != args.candidate_ref.strip()
-            or prev_fr["config_ref"] != args.config_ref.strip()
-        ):
+        sp = ledger["holdout_splits"].get(split)
+        if not sp:
+            return fail(f"Unknown holdout split `{split}`.")
+        if sp["status"] not in ("SEALED", "SEALED_REJECTED"):
             return fail(
-                f"Holdout split `{split}` was previously REJECTED (`{sp.get('last_rejected_freeze')}`); "
-                "re-freezing on it is allowed ONLY to narrow claims on the exact same candidate/config/run. "
-                "To change candidate or config, downgrade this split and use a fresh holdout split."
+                f"Holdout split `{split}` has status `{sp['status']}` (must be `SEALED` from a completed holdout run, "
+                "or `SEALED_REJECTED` for claim-narrowing only)."
             )
+        candidate_ref = args.candidate_ref.strip()
+        config_ref = args.config_ref.strip()
+        rubrics_ref = args.rubrics_ref.strip()
+        seeds_str = (args.seeds or "").strip()
+        sel_rules = (args.selection_rules or "").strip()
+        if not candidate_ref or not config_ref or not rubrics_ref:
+            return fail("`--candidate-ref`, `--config-ref`, and `--rubrics-ref` must be non-empty.")
 
-    claims = load_json_file(Path(args.claims_json))
-    if not isinstance(claims, list) or not claims:
-        return fail("`--claims-json` must be a non-empty JSON array of frozen claims.")
-    for idx, c in enumerate(claims):
-        if not isinstance(c, dict):
-            return fail(f"Frozen claim #{idx + 1} must be a JSON object.")
-        if c.get("claim_type") not in CLAIM_TYPES or not str(c.get("claim", "")).strip():
+        if sp["status"] == "SEALED_REJECTED":
+            prev_fr = ledger["freezes"].get(sp.get("last_rejected_freeze", ""))
+            if not prev_fr or prev_fr.get("invalidated"):
+                return fail(
+                    f"Prior rejected freeze `{sp.get('last_rejected_freeze')}` is missing or invalidated; "
+                    "downgrade this split and use a fresh holdout split."
+                )
+            prev_errs = verify_freeze_integrity(project, prev_fr)
+            if prev_errs:
+                return fail(
+                    "Prior rejected freeze failed integrity check (artifacts/Rubrics/config mutated in place):\n  - "
+                    + "\n  - ".join(prev_errs)
+                )
+            if (
+                prev_fr["benchmark_run_id"] != run_id
+                or prev_fr["e_accept_id"] != args.e_accept_id
+                or prev_fr["candidate_ref"] != candidate_ref
+                or prev_fr["config_ref"] != config_ref
+                or prev_fr["rubrics_ref"] != rubrics_ref
+                or prev_fr.get("seeds", "") != seeds_str
+                or prev_fr.get("selection_and_calibration_rules", "") != sel_rules
+            ):
+                return fail(
+                    f"Holdout split `{split}` was previously REJECTED (`{sp.get('last_rejected_freeze')}`); "
+                    "re-freezing on it is allowed ONLY to narrow claims on the exact same candidate, config, Rubrics, "
+                    "seeds, selection rules, and run. To change any of those, downgrade this split and use a fresh holdout split."
+                )
+
+        claims = load_json_file(Path(args.claims_json), schema_name="f-claims")
+        if not isinstance(claims, list) or not claims:
+            return fail("`--claims-json` must be a non-empty JSON array of frozen claims. Hint: run `ltro.py schema f-claims`.")
+        for idx, c in enumerate(claims):
+            if not isinstance(c, dict):
+                return fail(f"Frozen claim #{idx + 1} must be a JSON object. Hint: run `ltro.py schema f-claims`.")
+            if c.get("claim_type") not in CLAIM_TYPES or not _is_nonempty_str(c.get("claim")):
+                return fail(
+                    f"Frozen claim #{idx + 1} must specify non-empty string `claim` and `claim_type` in {', '.join(CLAIM_TYPES)}. "
+                    "Hint: run `ltro.py schema f-claims`."
+                )
+
+        # Compute cryptographic SHA-256 freeze hashes over all frozen artifacts, code, config, Rubrics, candidate, and claims
+        bench_art = run_rec.get("artifact", "")
+        if not bench_art:
+            return fail(f"Benchmark run `{run_id}` has no recorded artifact path.")
+        bench_sha = sha256_path(project, bench_art)
+        rubrics_sha = sha256_path(project, rubrics_ref)
+
+        e_fp = e_rec["fingerprint"]
+        cur_code_hash, _ = hash_code_paths(project, e_fp.get("code_files", []), require_nonempty=True)
+        if cur_code_hash != e_fp["code_hash"]:
             return fail(
-                f"Frozen claim #{idx + 1} must specify `claim` and `claim_type` in {', '.join(CLAIM_TYPES)}."
+                f"Code files drifted since `FULL_E` `{args.e_accept_id}`; re-verify via Gate E before freezing."
             )
+        e_cfg_file = e_fp.get("config_file", "")
+        e_cfg_sha = "NONE"
+        e_seed_keys = e_fp.get("seed_keys") or list(DEFAULT_SEED_KEYS)
+        if e_cfg_file or e_fp.get("config_hash", "NONE") != "NONE":
+            if config_ref == "NONE":
+                return fail(
+                    f"`FULL_E` `{args.e_accept_id}` verified config `{e_cfg_file}`; `--config-ref NONE` is forbidden."
+                )
+            cfg_seed_stripped = hash_config_without_seeds(project, config_ref, e_seed_keys)
+            if cfg_seed_stripped != e_fp["config_hash"]:
+                return fail(
+                    f"`--config-ref` `{config_ref}` non-seed config does not match `FULL_E` `{args.e_accept_id}`."
+                )
+            config_sha = sha256_path(project, config_ref)
+            if e_cfg_file:
+                cur_e_cfg_hash = hash_config_without_seeds(project, e_cfg_file, e_seed_keys)
+                if cur_e_cfg_hash != e_fp["config_hash"]:
+                    return fail(
+                        f"Non-seed config `{e_cfg_file}` drifted since `FULL_E` `{args.e_accept_id}`; re-verify via Gate E before freezing."
+                    )
+                e_cfg_sha = sha256_path(project, e_cfg_file)
+        else:
+            config_sha = "NONE" if config_ref == "NONE" else sha256_path(project, config_ref)
 
-    manifest_path = project / "gates" / "f" / f"{freeze_id}-freeze.json"
-    manifest = {
-        "freeze_id": freeze_id,
-        "candidate_ref": args.candidate_ref.strip(),
-        "claims": claims,
-        "config_ref": args.config_ref.strip(),
-        "rubrics_ref": args.rubrics_ref.strip(),
-        "e_accept_id": args.e_accept_id,
-        "benchmark_run_id": run_id,
-        "benchmark_artifact": run_rec.get("artifact", ""),
-        "holdout_split": split,
-        "seeds": args.seeds or "",
-        "selection_and_calibration_rules": args.selection_rules or "",
-        "manifest_path": str(manifest_path.relative_to(project).as_posix()),
-        "invalidated": False,
-        "timestamp": utc_now(),
-    }
-    atomic_write_json(manifest_path, manifest)
-    ledger["freezes"][freeze_id] = manifest
-    save_ledger(project, ledger)
-    print(f"Created immutable Gate F freeze manifest `{freeze_id}` -> {manifest_path}")
+        cand_path = Path(candidate_ref) if Path(candidate_ref).is_absolute() else project / candidate_ref
+        candidate_sha = sha256_path(project, candidate_ref) if cand_path.exists() else "NONE"
+
+        code_files_sha = {rel: sha256_path(project, rel) for rel in e_fp.get("code_files", [])}
+        claims_sha = hashlib.sha256(
+            json.dumps(claims, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+
+        manifest_path = project / "gates" / "f" / f"{freeze_id}-freeze.json"
+        manifest = {
+            "freeze_id": freeze_id,
+            "candidate_ref": candidate_ref,
+            "claims": claims,
+            "config_ref": config_ref,
+            "e_config_file": e_cfg_file,
+            "rubrics_ref": rubrics_ref,
+            "e_accept_id": args.e_accept_id,
+            "benchmark_run_id": run_id,
+            "benchmark_artifact": bench_art,
+            "holdout_split": split,
+            "seeds": seeds_str,
+            "selection_and_calibration_rules": sel_rules,
+            "frozen_hashes": {
+                "benchmark_artifact_sha256": bench_sha,
+                "rubrics_sha256": rubrics_sha,
+                "config_sha256": config_sha,
+                "e_config_sha256": e_cfg_sha,
+                "candidate_artifact_sha256": candidate_sha,
+                "code_files_sha256": code_files_sha,
+                "claims_sha256": claims_sha,
+            },
+            "manifest_path": str(manifest_path.relative_to(project).as_posix()),
+            "invalidated": False,
+            "timestamp": utc_now(),
+        }
+        atomic_write_json(manifest_path, manifest)
+        manifest_entry = dict(manifest)
+        manifest_entry["manifest_sha256"] = sha256_file(manifest_path)
+        ledger["freezes"][freeze_id] = manifest_entry
+        save_ledger(project, ledger)
+    print(f"Created immutable Gate F freeze manifest `{freeze_id}` (SHA-256 locked) -> {manifest_path}")
     return 0
 
 
 def cmd_record_f(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    ledger = load_ledger(project)
-    task = ledger["dispatches"].get(args.task)
-    _check_active_task(task, "gate-f", args.task)
+    with project_lock(project, shared=False):
+        ledger = load_ledger(project)
+        task = ledger["dispatches"].get(args.task)
+        _check_active_task(task, "gate-f", args.task)
 
-    freeze_id = validate_safe_id(args.freeze_id, "freeze-id")
-    if freeze_id != task.get("freeze_id"):
-        return fail(f"Freeze mismatch: task `{args.task}` was dispatched for `{task.get('freeze_id')}`, not `{freeze_id}`.")
-
-    violations = verify_snapshot_guards(project, task)
-    if violations:
-        return fail("Gate F violated guard by mutating protected code/state files:\n  - " + "\n  - ".join(violations))
-
-    fr = ledger["freezes"].get(freeze_id)
-    if not fr:
-        return fail(f"Unknown freeze manifest `{freeze_id}`.")
-
-    sealed_abs = ensure_inside_sealed_holdout(project, args.sealed_details_path)
-    if not sealed_abs.is_file():
-        return fail(f"Sealed item-level holdout file does not exist on disk: {sealed_abs}")
-    sealed_rel = sealed_abs.relative_to(project.resolve()).as_posix()
-
-    rubrics = load_json_file(Path(args.rubrics_json))
-    if not isinstance(rubrics, list) or not rubrics:
-        return fail("`--rubrics-json` must be a non-empty JSON array.")
-    for idx, row in enumerate(rubrics):
-        if not isinstance(row, dict):
-            return fail(f"Rubric row #{idx + 1} must be a JSON object.")
-        grade = row.get("grade")
-        if grade not in RUBRIC_GRADES:
-            return fail(f"Rubric row #{idx + 1} has invalid grade `{grade}`.")
-        if grade in ("PASS", "FAIL") and not str(row.get("artifact_path", "")).strip():
-            return fail(f"Rubric row #{idx + 1} (`{grade}`) missing `artifact_path`.")
-
-    claims_audit = load_json_file(Path(args.claims_audit_json))
-    if not isinstance(claims_audit, list) or not claims_audit:
-        return fail("`--claims-audit-json` must be a non-empty JSON array.")
-    for idx, c in enumerate(claims_audit):
-        if not isinstance(c, dict):
-            return fail(f"Claim audit row #{idx + 1} must be a JSON object.")
-        if c.get("claim_type") not in CLAIM_TYPES or not str(c.get("claim", "")).strip():
-            return fail(f"Claim audit row #{idx + 1} must specify valid `claim` and `claim_type`.")
-
-    frozen_pairs = Counter((c["claim"].strip(), c["claim_type"]) for c in fr.get("claims", []))
-    audited_pairs = Counter((c["claim"].strip(), c["claim_type"]) for c in claims_audit)
-    if audited_pairs != frozen_pairs:
-        return fail(
-            "Claims audit must match every frozen `(claim, claim_type)` in the freeze manifest verbatim "
-            "(cannot omit frozen claims or alter their `claim_type`)."
-        )
-
-    failures: list[str] = []
-    if fr.get("invalidated"):
-        failures.append(f"freeze `{freeze_id}` is invalidated")
-    e_rec = ledger["e_accepts"].get(fr["e_accept_id"])
-    if not e_rec or e_rec["status"] != "VALID" or e_rec["level"] != "FULL_E":
-        failures.append(f"`FULL_E` `{fr['e_accept_id']}` is not VALID")
-    run_rec = ledger["runs"].get(fr["benchmark_run_id"])
-    if not run_rec or run_rec["status"] != "COMPLETED" or run_rec.get("invalidated") or not run_rec.get("is_holdout"):
-        failures.append(f"Benchmark run `{fr['benchmark_run_id']}` is not COMPLETED, holdout, & valid")
-    sp = ledger["holdout_splits"].get(fr["holdout_split"])
-    if not sp or sp["status"] == "DOWNGRADED_TO_EXPLORE":
-        failures.append(f"holdout split `{fr['holdout_split']}` is downgraded/contaminated")
-
-    non_pass_rubrics = [r.get("rubric", f"#{i+1}") for i, r in enumerate(rubrics) if r["grade"] != "PASS"]
-    if non_pass_rubrics:
-        failures.append(f"non-PASS Rubrics: {', '.join(non_pass_rubrics)}")
-
-    for i, c in enumerate(claims_audit):
-        label = c.get("claim", f"claim#{i+1}")
-        if not c.get("evidence_type_matched") or not c.get("supported"):
-            failures.append(f"claim `{label}` failed Claim-to-Evidence type matching")
-        if c["claim_type"] == "mechanistic_attribution" and not c.get("rival_distinguished"):
-            failures.append(
-                f"mechanistic claim `{label}` lacks rival-distinguishing evidence (code check + perf gain is insufficient)"
+        freeze_id = validate_safe_id(args.freeze_id, "freeze-id")
+        if freeze_id != task.get("freeze_id"):
+            return fail(
+                f"Freeze mismatch: task `{args.task}` was dispatched for `{task.get('freeze_id')}`, not `{freeze_id}`."
             )
 
-    if args.verdict == "ACCEPT" and failures:
-        return fail("Gate F zero-compromise biconditional REFUSED `ACCEPT`:\n  - " + "\n  - ".join(failures))
+        violations = verify_snapshot_guards(project, task)
+        if violations:
+            return fail("Gate F violated guard by mutating protected code/state files:\n  - " + "\n  - ".join(violations))
 
-    gf_id = next_id(ledger, "gate_f", "GF")
-    receipt_path = project / "gates" / "f" / f"{gf_id}-{freeze_id}.json"
-    receipt = {
-        "gate_f_id": gf_id,
-        "task_id": args.task,
-        "freeze_id": freeze_id,
-        "verdict": args.verdict,
-        "rationale": args.rationale.strip(),
-        "rubrics": rubrics,
-        "claims_audit": claims_audit,
-        "sealed_details_path": sealed_rel,
-        "reviewer_model": args.reviewer_model or "unspecified",
-        "invalidated": False,
-        "timestamp": utc_now(),
-    }
-    atomic_write_json(receipt_path, receipt)
-    ledger["gate_f_verdicts"][gf_id] = {
-        "gate_f_id": gf_id,
-        "freeze_id": freeze_id,
-        "verdict": args.verdict,
-        "rationale": args.rationale.strip(),
-        "sealed_details_path": sealed_rel,
-        "receipt_path": str(receipt_path.relative_to(project).as_posix()),
-        "invalidated": False,
-        "timestamp": utc_now(),
-    }
-    if sp and sp["status"] != "DOWNGRADED_TO_EXPLORE":
-        sp["sealed_path"] = sealed_rel
-        if args.verdict == "REJECT":
-            sp["status"] = "SEALED_REJECTED"
-            sp["last_rejected_freeze"] = freeze_id
-            sp["note"] = f"Rejected by `{gf_id}`; re-freeze allowed only for claim-narrowing on same run"
-        else:
-            sp["status"] = "SEALED"
+        fr = ledger["freezes"].get(freeze_id)
+        if not fr:
+            return fail(f"Unknown freeze manifest `{freeze_id}`.")
 
-    task["status"] = "COLLECTED"
-    task["deliverable"] = str(receipt_path.relative_to(project).as_posix())
-    ledger["current_position"] = "SELECTING"
-    save_ledger(project, ledger)
+        sealed_abs = ensure_inside_sealed_holdout(project, args.sealed_details_path)
+        if not sealed_abs.is_file():
+            return fail(f"Sealed item-level holdout file does not exist on disk: {sealed_abs}")
+        sealed_rel = sealed_abs.relative_to(project.resolve()).as_posix()
+
+        rubrics = load_json_file(Path(args.rubrics_json), schema_name="f-rubrics")
+        if not isinstance(rubrics, list) or not rubrics:
+            return fail("`--rubrics-json` must be a non-empty JSON array. Hint: run `ltro.py schema f-rubrics`.")
+        for idx, row in enumerate(rubrics):
+            if not isinstance(row, dict):
+                return fail(f"Rubric row #{idx + 1} must be a JSON object. Hint: run `ltro.py schema f-rubrics`.")
+            for req_key in ("rubric", "criterion", "evidence"):
+                if not _is_nonempty_str(row.get(req_key)):
+                    return fail(
+                        f"Rubric row #{idx + 1} missing non-empty string `{req_key}`. Hint: run `ltro.py schema f-rubrics`."
+                    )
+            grade = row.get("grade")
+            if grade not in RUBRIC_GRADES:
+                return fail(
+                    f"Rubric row #{idx + 1} has invalid grade `{grade}`. Hint: run `ltro.py schema f-rubrics`."
+                )
+            art_val = row.get("artifact_path", "")
+            if not isinstance(art_val, str):
+                return fail(
+                    f"Rubric row #{idx + 1} `artifact_path` must be a string. Hint: run `ltro.py schema f-rubrics`."
+                )
+            art_raw = art_val.strip()
+            if grade in ("PASS", "FAIL"):
+                if not art_raw:
+                    return fail(
+                        f"Rubric row #{idx + 1} (`{grade}`) missing `artifact_path`. Hint: run `ltro.py schema f-rubrics`."
+                    )
+                resolve_existing_artifact(project, art_raw)
+
+        claims_audit = load_json_file(Path(args.claims_audit_json), schema_name="f-claims-audit")
+        if not isinstance(claims_audit, list) or not claims_audit:
+            return fail(
+                "`--claims-audit-json` must be a non-empty JSON array. Hint: run `ltro.py schema f-claims-audit`."
+            )
+        for idx, c in enumerate(claims_audit):
+            if not isinstance(c, dict):
+                return fail(
+                    f"Claim audit row #{idx + 1} must be a JSON object. Hint: run `ltro.py schema f-claims-audit`."
+                )
+            if c.get("claim_type") not in CLAIM_TYPES or not _is_nonempty_str(c.get("claim")):
+                return fail(
+                    f"Claim audit row #{idx + 1} must specify valid non-empty string `claim` and `claim_type`. "
+                    "Hint: run `ltro.py schema f-claims-audit`."
+                )
+            if not isinstance(c.get("evidence_type_matched"), bool) or not isinstance(c.get("supported"), bool):
+                return fail(
+                    f"Claim audit row #{idx + 1} must specify boolean `evidence_type_matched` and `supported`. "
+                    "Hint: run `ltro.py schema f-claims-audit`."
+                )
+            if "rival_distinguished" in c and not isinstance(c["rival_distinguished"], bool):
+                return fail(
+                    f"Claim audit row #{idx + 1} `rival_distinguished` must be a boolean. "
+                    "Hint: run `ltro.py schema f-claims-audit`."
+                )
+
+        frozen_pairs = Counter((c["claim"].strip(), c["claim_type"]) for c in fr.get("claims", []))
+        audited_pairs = Counter((c["claim"].strip(), c["claim_type"]) for c in claims_audit)
+        if audited_pairs != frozen_pairs:
+            return fail(
+                "Claims audit must match every frozen `(claim, claim_type)` in the freeze manifest verbatim "
+                "(cannot omit frozen claims or alter their `claim_type`)."
+            )
+
+        failures: list[str] = []
+        if fr.get("invalidated"):
+            failures.append(f"freeze `{freeze_id}` is invalidated")
+        failures.extend(verify_freeze_integrity(project, fr))
+        e_rec = ledger["e_accepts"].get(fr["e_accept_id"])
+        if not e_rec or e_rec["status"] != "VALID" or e_rec["level"] != "FULL_E":
+            failures.append(f"`FULL_E` `{fr['e_accept_id']}` is not VALID")
+        run_rec = ledger["runs"].get(fr["benchmark_run_id"])
+        if not run_rec or run_rec["status"] != "COMPLETED" or run_rec.get("invalidated") or not run_rec.get("is_holdout"):
+            failures.append(f"Benchmark run `{fr['benchmark_run_id']}` is not COMPLETED, holdout, & valid")
+        sp = ledger["holdout_splits"].get(fr["holdout_split"])
+        if not sp or sp["status"] == "DOWNGRADED_TO_EXPLORE":
+            failures.append(f"holdout split `{fr['holdout_split']}` is downgraded/contaminated")
+
+        non_pass_rubrics = [r.get("rubric", f"#{i+1}") for i, r in enumerate(rubrics) if r["grade"] != "PASS"]
+        if non_pass_rubrics:
+            failures.append(f"non-PASS Rubrics: {', '.join(non_pass_rubrics)}")
+
+        for i, c in enumerate(claims_audit):
+            label = c.get("claim", f"claim#{i+1}")
+            if c.get("evidence_type_matched") is not True or c.get("supported") is not True:
+                failures.append(f"claim `{label}` failed Claim-to-Evidence type matching")
+            if c["claim_type"] == "mechanistic_attribution" and c.get("rival_distinguished") is not True:
+                failures.append(
+                    f"mechanistic claim `{label}` lacks rival-distinguishing evidence (code check + perf gain is insufficient)"
+                )
+
+        if args.verdict == "ACCEPT" and failures:
+            return fail("Gate F zero-compromise biconditional REFUSED `ACCEPT`:\n  - " + "\n  - ".join(failures))
+
+        gf_id = next_id(ledger, "gate_f", "GF")
+        receipt_path = project / "gates" / "f" / f"{gf_id}-{freeze_id}.json"
+        receipt = {
+            "gate_f_id": gf_id,
+            "task_id": args.task,
+            "freeze_id": freeze_id,
+            "verdict": args.verdict,
+            "rationale": args.rationale.strip(),
+            "rubrics": rubrics,
+            "claims_audit": claims_audit,
+            "sealed_details_path": sealed_rel,
+            "reviewer_model": args.reviewer_model or "unspecified",
+            "invalidated": False,
+            "timestamp": utc_now(),
+        }
+        atomic_write_json(receipt_path, receipt)
+        ledger["gate_f_verdicts"][gf_id] = {
+            "gate_f_id": gf_id,
+            "freeze_id": freeze_id,
+            "verdict": args.verdict,
+            "rationale": args.rationale.strip(),
+            "sealed_details_path": sealed_rel,
+            "receipt_path": str(receipt_path.relative_to(project).as_posix()),
+            "invalidated": False,
+            "timestamp": utc_now(),
+        }
+        if sp and sp["status"] != "DOWNGRADED_TO_EXPLORE":
+            sp["sealed_path"] = sealed_rel
+            if args.verdict == "REJECT":
+                sp["status"] = "SEALED_REJECTED"
+                sp["last_rejected_freeze"] = freeze_id
+                sp["note"] = f"Rejected by `{gf_id}`; re-freeze allowed only for claim-narrowing on same run"
+            else:
+                sp["status"] = "SEALED"
+
+        task["status"] = "COLLECTED"
+        task["deliverable"] = str(receipt_path.relative_to(project).as_posix())
+        ledger["current_position"] = "SELECTING"
+        save_ledger(project, ledger)
     print(f"Recorded Gate F `{gf_id}` ({freeze_id}) -> {args.verdict} (sealed details: {sealed_rel})")
     return 0
 
 
 def cmd_append_finding(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    ledger = load_ledger(project)
-    fid = next_id(ledger, "finding", "F")
-    linked_e = ""
-    if args.linked_run:
-        r = ledger["runs"].get(args.linked_run)
-        if not r:
-            return fail(f"Unknown `--linked-run`: {args.linked_run}")
-        linked_e = r.get("e_accept_id", "")
+    with project_lock(project, shared=False):
+        ledger = load_ledger(project)
+        fid = next_id(ledger, "finding", "F")
+        linked_e = ""
+        if args.linked_run:
+            r = ledger["runs"].get(args.linked_run)
+            if not r:
+                return fail(f"Unknown `--linked-run`: {args.linked_run}")
+            linked_e = r.get("e_accept_id", "")
 
-    entry = {
-        "finding_id": fid,
-        "source": args.source.strip(),
-        "target": args.target.strip(),
-        "kind": args.kind,
-        "expectation": args.expectation.strip(),
-        "observation": args.observation.strip(),
-        "strength": args.strength,
-        "status": args.status,
-        "evidence_path": args.evidence_path.strip(),
-        "linked_run": args.linked_run or "",
-        "linked_e_accept": linked_e,
-        "invalidated": False,
-        "timestamp": utc_now(),
-    }
-    ledger["findings"].append(entry)
-    append_findings_line(
-        project,
-        ledger,
-        fid,
-        entry["source"],
-        entry["target"],
-        entry["kind"],
-        entry["expectation"],
-        entry["observation"],
-        entry["strength"],
-        entry["status"],
-        entry["evidence_path"],
-    )
-    save_ledger(project, ledger)
+        entry = {
+            "finding_id": fid,
+            "source": args.source.strip(),
+            "target": args.target.strip(),
+            "kind": args.kind,
+            "expectation": args.expectation.strip(),
+            "observation": args.observation.strip(),
+            "strength": args.strength,
+            "status": args.status,
+            "evidence_path": args.evidence_path.strip(),
+            "linked_run": args.linked_run or "",
+            "linked_e_accept": linked_e,
+            "invalidated": False,
+            "timestamp": utc_now(),
+        }
+        ledger["findings"].append(entry)
+        append_findings_line(
+            project,
+            ledger,
+            fid,
+            entry["source"],
+            entry["target"],
+            entry["kind"],
+            entry["expectation"],
+            entry["observation"],
+            entry["strength"],
+            entry["status"],
+            entry["evidence_path"],
+        )
+        save_ledger(project, ledger)
     print(f"Appended finding `{fid}` to findings.md")
     return 0
 
 
 def cmd_close(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    ledger = load_ledger(project)
+    with project_lock(project, shared=False):
+        ledger = load_ledger(project)
 
-    if args.mode == "delivered":
-        if not args.gate_f_id:
-            return fail("`close --mode delivered` requires `--gate-f-id <GF-XXXX>`.")
-        gv = ledger["gate_f_verdicts"].get(args.gate_f_id)
-        if not gv or gv["verdict"] != "ACCEPT" or gv.get("invalidated"):
-            return fail(f"Gate F verdict `{args.gate_f_id}` is missing, not ACCEPT, or invalidated.")
-        fr = ledger["freezes"].get(gv["freeze_id"])
-        if not fr or fr.get("invalidated"):
-            return fail(f"Freeze `{gv['freeze_id']}` is invalidated.")
-        e_rec = ledger["e_accepts"].get(fr["e_accept_id"])
-        if not e_rec or e_rec["status"] != "VALID" or e_rec["level"] != "FULL_E":
-            return fail(f"Underlying `FULL_E` `{fr['e_accept_id']}` is no longer VALID.")
-        run_rec = ledger["runs"].get(fr["benchmark_run_id"])
-        if not run_rec or run_rec["status"] != "COMPLETED" or run_rec.get("invalidated") or not run_rec.get("is_holdout"):
-            return fail(f"Underlying Benchmark run `{fr['benchmark_run_id']}` is not COMPLETED, holdout, & valid.")
-        sp = ledger["holdout_splits"].get(fr["holdout_split"])
-        if not sp or sp["status"] == "DOWNGRADED_TO_EXPLORE":
-            return fail(f"Underlying holdout split `{fr['holdout_split']}` is downgraded/contaminated.")
-        ledger["program_status"] = "DELIVERED_F_ACCEPTED"
-        ledger["delivered_gate_f_id"] = args.gate_f_id
+        if args.mode == "delivered":
+            if not args.gate_f_id:
+                return fail("`close --mode delivered` requires `--gate-f-id <GF-XXXX>`.")
+            gv = ledger["gate_f_verdicts"].get(args.gate_f_id)
+            if not gv or gv["verdict"] != "ACCEPT" or gv.get("invalidated"):
+                return fail(f"Gate F verdict `{args.gate_f_id}` is missing, not ACCEPT, or invalidated.")
+            fr = ledger["freezes"].get(gv["freeze_id"])
+            if not fr or fr.get("invalidated"):
+                return fail(f"Freeze `{gv['freeze_id']}` is invalidated.")
+            freeze_errs = verify_freeze_integrity(project, fr)
+            if freeze_errs:
+                return fail("Freeze integrity check failed on delivery:\n  - " + "\n  - ".join(freeze_errs))
+            e_rec = ledger["e_accepts"].get(fr["e_accept_id"])
+            if not e_rec or e_rec["status"] != "VALID" or e_rec["level"] != "FULL_E":
+                return fail(f"Underlying `FULL_E` `{fr['e_accept_id']}` is no longer VALID.")
+            run_rec = ledger["runs"].get(fr["benchmark_run_id"])
+            if not run_rec or run_rec["status"] != "COMPLETED" or run_rec.get("invalidated") or not run_rec.get("is_holdout"):
+                return fail(f"Underlying Benchmark run `{fr['benchmark_run_id']}` is not COMPLETED, holdout, & valid.")
+            sp = ledger["holdout_splits"].get(fr["holdout_split"])
+            if not sp or sp["status"] == "DOWNGRADED_TO_EXPLORE":
+                return fail(f"Underlying holdout split `{fr['holdout_split']}` is downgraded/contaminated.")
+            ledger["program_status"] = "DELIVERED_F_ACCEPTED"
+            ledger["delivered_gate_f_id"] = args.gate_f_id
+            ledger["close_reason"] = args.reason.strip()
+            ledger["current_position"] = "FINISHED"
+            save_ledger(project, ledger)
+            print(f"Program CLOSED -> DELIVERED_F_ACCEPTED ({args.gate_f_id})")
+            return 0
+
+        ledger["program_status"] = "STOPPED_UNVERIFIED"
         ledger["close_reason"] = args.reason.strip()
-        ledger["current_position"] = "FINISHED"
+        ledger["current_position"] = "FINISHED_UNVERIFIED"
         save_ledger(project, ledger)
-        print(f"Program CLOSED -> DELIVERED_F_ACCEPTED ({args.gate_f_id})")
-        return 0
-
-    ledger["program_status"] = "STOPPED_UNVERIFIED"
-    ledger["close_reason"] = args.reason.strip()
-    ledger["current_position"] = "FINISHED_UNVERIFIED"
-    save_ledger(project, ledger)
     print(f"Program CLOSED -> STOPPED_UNVERIFIED (**NOT FINAL-GATE APPROVED**): {args.reason.strip()}")
     return 0
 
@@ -1867,6 +2440,16 @@ def build_parser() -> argparse.ArgumentParser:
         description="Deterministic state-machine & hard-rail CLI for Long Trace Research Orchestration.",
     )
     sub = p.add_subparsers(dest="command", required=True)
+
+    sp = sub.add_parser("schema", help="Print JSON Schema & minimal example for structured CLI inputs.")
+    sp.add_argument(
+        "name",
+        choices=(*INPUT_SCHEMAS.keys(), "list", "all"),
+        help="Schema name, `list`, or `all`.",
+    )
+    sp.add_argument("--example", action="store_true", help="Print only the ready-to-use JSON example.")
+    sp.add_argument("--json", action="store_true", help="JSON output for `list`.")
+    sp.set_defaults(func=cmd_schema)
 
     sp = sub.add_parser("init", help="Initialize a new research workspace.")
     sp.add_argument("--project", required=True)
@@ -1996,7 +2579,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--reason", required=True)
     sp.set_defaults(func=cmd_downgrade_holdout)
 
-    sp = sub.add_parser("freeze-f", help="Create an immutable pre-Gate-F freeze manifest.")
+    sp = sub.add_parser("freeze-f", help="Create an immutable SHA-256 locked pre-Gate-F freeze manifest.")
     sp.add_argument("--project", required=True)
     sp.add_argument("--freeze-id", required=True)
     sp.add_argument("--candidate-ref", required=True)

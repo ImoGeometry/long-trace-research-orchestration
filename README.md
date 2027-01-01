@@ -9,7 +9,8 @@ Instead of marching down a rigid linear pipeline with subjective 1–10 review s
 - **Explore freely; prove strictly at claim boundaries & delivery.** Early `explore` stays fast and bold (candidate formulas and `TBD` mechanisms welcome); evidentiary rigor tightens strictly in `broaden-claim` and `final-gate`.
 - **Gate T (`gate-t`) catches hard flaws and maps blind spots—never polices motivation.** Triggered only for formal theories, core innovations, or new methodologies; rejects strictly on verifiable logical/math breaks, definition–implementation degeneracy, or head-on contradictions; always produces four non-blocking diagnostics (*Blind Areas*, *Innovation Standard*, *Orthogonality to Prior Work*, *Competing Explanations & Simplification/Broadening Controls*).
 - **Gate E (`gate-e`) verifies real code on real fixtures before compute is spent.** Tiered `LIGHT_E` / `FULL_E`, deterministic code + seed-stripped config fingerprinting (same-scope multi-seed reuse), incremental slices, regression-aware 2-round re-review, protected-file mutation guards, and cascading post-hoc bug revocation (`revoke-e`).
-- **Gate F (`gate-f`) is zero compromise.** Immutable freeze manifest, independent recomputation of real Benchmark artifacts on disk against pre-registered Rubrics, sealed holdout isolation (`sealed-holdout/`), strict **Claim-to-Evidence Type Matching**, and hard biconditional enforcement in `ltro.py record-f`.
+- **Gate F (`gate-f`) is zero compromise.** Immutable SHA-256-locked freeze manifest, independent recomputation of real Benchmark artifacts on disk against pre-registered Rubrics (verifying on-disk artifact existence for `PASS`/`FAIL`), sealed holdout isolation (`sealed-holdout/`), strict **Claim-to-Evidence Type Matching**, and hard biconditional enforcement in `ltro.py record-f`.
+- **Concurrency-safe & schema-guided CLI.** All `ltro.py` commands synchronize on a cross-platform file lock (`.ltro/ledger.lock`) with collision-proof atomic writes, and expose `ltro.py schema <name> [--example]` for every structured JSON input (`t-diagnostics`, `t-blocking`, `e-blocking`, `f-claims`, `f-rubrics`, `f-claims-audit`).
 
 ## Install as an Antigravity Skill
 
@@ -46,8 +47,9 @@ python3 -m unittest discover -s tests -v
 | Path | Description |
 |---|---|
 | [`SKILL.md`](SKILL.md) | Antigravity-native Skill entry point (YAML frontmatter, subagent routing table, reactive wakeup, guarded Center control loop) |
-| [`scripts/ltro.py`](scripts/ltro.py) | Zero-dependency stdlib Python CLI enforcing state ledger, Task-ID lifecycle, Gate T/E/F hard rails, seed-normalized E fingerprinting, protected-file guards, cascading `revoke-e`, holdout sealing/downgrade, and strict Gate F biconditional |
+| [`scripts/ltro.py`](scripts/ltro.py) | Zero-dependency stdlib Python CLI enforcing file-locked state ledger, Task-ID lifecycle, Gate T/E/F hard rails, seed-normalized E fingerprinting, protected-file guards, cascading `revoke-e`, holdout sealing/downgrade, SHA-256 freeze integrity, `schema` introspection, and strict Gate F biconditional |
 | [`scripts/install.py`](scripts/install.py) | Cross-platform installer for Antigravity workspace/global, Codex, or custom skill destinations |
+| [`LICENSE`](LICENSE) | MIT License |
 | [`prompts/`](prompts/) | Complete immutable suite of 9 standalone English node prompts (3,534 words total; loaded verbatim by `ltro.py`) |
 | [`resources/`](resources/) | Workspace templates (`RESEARCH_BRIEF`, `STATE`, `findings`) |
 | [`tests/test_ltro.py`](tests/test_ltro.py) | End-to-end & regression unittest suite covering every gate, guard, cascade, and installer path |

@@ -114,6 +114,8 @@ When the subagent replies:
 ## 3. References & Helpers
 
 - CLI reference & subcommand help: `python3 "<SKILL_DIR>/scripts/ltro.py" --help`
+- Structured JSON input schemas & examples (reduces malformed-arg retries): `python3 "<SKILL_DIR>/scripts/ltro.py" schema list` / `schema <t-diagnostics|t-blocking|e-blocking|f-claims|f-rubrics|f-claims-audit> [--example]`
+- Concurrency & integrity: all `ltro.py` commands acquire a cross-platform lock on `.ltro/ledger.lock`; `freeze-f` locks SHA-256 hashes over frozen manifests, Benchmark artifacts, Rubrics, config, code, and claims.
 - Templates: [`resources/`](./resources/) (`RESEARCH_BRIEF`, `STATE`, `findings`)
 - Master orchestration spec & prompt design blueprint: [`outputs/科研编排方案.md`](./outputs/科研编排方案.md), [`outputs/prompt-design-plan.md`](./outputs/prompt-design-plan.md)
 - Local installation helper (Antigravity / Codex): [`scripts/install.py`](./scripts/install.py)

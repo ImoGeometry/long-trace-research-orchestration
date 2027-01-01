@@ -13,6 +13,7 @@ SKILL_NAME = "long-trace-research-orchestration"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 REQUIRED_FILES = [
     "SKILL.md",
+    "LICENSE",
     "scripts/ltro.py",
     "prompts/00-center.md",
     "prompts/01-explore.md",
@@ -30,6 +31,7 @@ REQUIRED_FILES = [
 COPY_ITEMS = [
     "SKILL.md",
     "README.md",
+    "LICENSE",
     "prompts",
     "scripts",
     "resources",
