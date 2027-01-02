@@ -56,6 +56,8 @@ flowchart LR
 Resolve `<SKILL_DIR>` to the directory containing this `SKILL.md` and `<PROJECT>` to the active research workspace.
 
 ### Step 0 — Initialize or Resume
+
+Use Python 3.10+ with SQLite. For older projects containing only `.ltro/ledger.json`, run `ltro.py migrate --project "<PROJECT>"` once before resume. See [evidence and recovery](references/evidence.md).
 - **New research project**:
   ```bash
   python3 "<SKILL_DIR>/scripts/ltro.py" init --project "<PROJECT>" \
@@ -68,7 +70,7 @@ Resolve `<SKILL_DIR>` to the directory containing this `SKILL.md` and `<PROJECT>
   ```bash
   python3 "<SKILL_DIR>/scripts/ltro.py" status --project "<PROJECT>"
   ```
-  Read `STATE.md` and recent `findings.md`. Handle in-flight tasks, pending T/E re-reviews (checking round count `1/2` or `2/2`), revoked scopes, and remaining budget before scheduling new work.
+  Read the active context and `STATE.md`. Use `recall --topic` for older evidence and `trace --finding` to check provenance. Handle in-flight tasks, pending T/E re-reviews (checking round count `1/2` or `2/2`), revoked scopes, and remaining budget before scheduling new work.
 
 ### Step 1 — Select Next Step
 Follow [`prompts/00-center.md`](./prompts/00-center.md):
@@ -77,6 +79,10 @@ Follow [`prompts/00-center.md`](./prompts/00-center.md):
 - Match rigor to intent: stay fast in `explore` (no premature proof burden, `TBD` hypothesis welcome), tighten controls only in `broaden-claim`, enforce zero compromise in `final-gate`.
 
 ### Step 2 — Guarded Dispatch (`ltro.py dispatch`)
+Record the decision with `--decision-at-stake`. Use `--topic` for automatic recall, `--cite F-…` for each decisive finding and `--theory <target>` for a Gate T rival control. Keep the original expectation or open question in `--question-scope`. For pure re-analysis supply `--re-analysis-only` and one `--source-run` per development input.
+
+For Gate E supply `--code-paths`, `--data-ref`, `--eval-ref` and the exact config or [configuration matrix](references/matrix.md). Test every branch and return branch evidence. Preserve the seed policy. Each new run binds one accepted configuration, including its actual seeds.
+
 Generate the exact fresh-context dispatch packet and atomically lock state (`PLANNED` → `IN_PROGRESS`) + protected-file SHA-256 snapshots:
 
 ```bash
@@ -104,9 +110,9 @@ When the subagent replies:
 2. Record the structured outcome using the node's deterministic command:
    - **Gate T**: `record-t` (validates blocking categories + mandatory 4 diagnostics on Round 0) or `downgrade-t` (after rejection/2-round cap: `empirical_trial` or `archive_pivot`).
    - **Gate E**: `record-e` (records `LIGHT_E`/`FULL_E` scope fingerprint + test evidence). Beyond 2 rounds, never run buggy code—roll back, shrink scope, or switch implementation.
-   - **Experiment**: `record-run` (seals `final-gate`/holdout outputs so scores never leak to Center; flags `HALTED_BUG` if broken).
+   - **Experiment**: Use `record-run --artifact <file>` on completed development runs. For paired comparisons include `--manifest <file>` and inspect `compare --group <name>`. Keep prediction rows and relevant telemetry. For a partial trajectory use `EARLY_STOPPED` with an artifact and `--stop-reason`. On holdouts use `record-run --sealed-output <file>` (seals `final-gate`/holdout outputs so scores never leak to Center; flags `HALTED_BUG` if broken).
    - **Confirmed post-hoc bug** (from `experiment` or `rebuttal` Layer 1): run `revoke-e` immediately—cascades `INVALIDATED` across all downstream runs, linked findings, freezes, and dependent verdicts.
-   - **Belief update**: `append-finding` (strictly append-only to `findings.md` with validated vocabulary).
+   - **Belief update**: Append decision-relevant observations with `append-finding`. Link every necessary run or finding. Use `--contradicts` for a counterexample and `--depends-on` for a necessary premise. Pin changed priorities with `--pin` or `focus`. The CLI regenerates Markdown from SQLite.
    - **Holdout hygiene**: If Center ever reads a sealed holdout artifact or steers from holdout feedback, run `downgrade-holdout` immediately.
 3. Close the dispatch: `record-t`, `record-e`, `record-run`, and `record-f` automatically mark the task `COLLECTED` (subsequent `mark --status COLLECTED` is a safe no-op); for `explore`, `eng-implement`, `rebuttal`, and `synthesis`, close via `mark --status COLLECTED`, then return to Step 1.
 
@@ -122,6 +128,8 @@ When the subagent replies:
 ---
 
 ## 3. References & Helpers
+
+- [Evidence, decisions and migration](references/evidence.md) · [Diagnostic matrices](references/matrix.md) · [Native plugins](references/plugins.md)
 
 - Cross-harness adapter recipes (Antigravity, Codex CLI, Claude Code, Cursor, OpenCode): [`references/harness-adapters.md`](./references/harness-adapters.md)
 - CLI reference & subcommand help: `python3 "<SKILL_DIR>/scripts/ltro.py" --help`

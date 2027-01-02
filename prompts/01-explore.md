@@ -16,7 +16,7 @@ Match your bar to stage intent. In `explore`, move boldly and cheaply—favor in
 
 **Anchor and simplify.** Name where the baseline breaks and why naive fixes miss it. Specify what stays frozen or reused and what tempting complexity you exclude.
 
-**Information-first experiments.** Order probes and ablations for maximum early information per unit compute. Favor tests where either positive or negative results change a decision, and flag redundant ablations not worth running.
+**Information-first experiments.** Treat diagnostic ablations as probes. Specify fixed conditions, factors, useful observables and which comparisons separate explanations. Order tests by information per unit compute. Favor tests where either positive or negative results change a decision, and flag redundant ablations not worth running.
 
 **Clean literature synthesis.** Group prior work by mechanism, map consensus against disagreement, and identify actionable gaps.
 

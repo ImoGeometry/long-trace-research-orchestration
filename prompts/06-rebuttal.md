@@ -8,7 +8,7 @@ Dissect objectively—never defend a hypothesis out of loyalty, and never throw 
 
 ## How to Think & Work
 
-Read the original claim, approved version text, raw experimental measurements, and prior `gate-t` diagnostics (blind areas and competing explanations) together.
+Trace required evidence to source runs. Read the original claim, approved version text, raw measurements, and prior `gate-t` diagnostics (blind areas and competing explanations) together.
 
 Diagnose from existing evidence first. Pinpoint the exact inferential step that broke, while cleanly separating surviving empirical facts from unsupported theory. Be honest about scope: never stretch a single local win into a universal claim, and state precisely what the data shows versus what it fails to show.
 

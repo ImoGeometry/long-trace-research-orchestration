@@ -1,0 +1,12 @@
+{
+  "name": "ltro-marketplace",
+  "owner": { "name": "ImoGeometry" },
+  "metadata": { "description": "Long Trace Research Orchestration for Claude Code." },
+  "plugins": [
+    {
+      "name": "ltro",
+      "source": "./",
+      "description": "Run and resume multi-round AI/ML research with review gates and a persistent evidence ledger."
+    }
+  ]
+}

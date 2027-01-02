@@ -14,7 +14,7 @@ Match depth to the requested verification level (`LIGHT_E` vs. `FULL_E`) and foc
 
 ## Hard Rails & Handoff
 
-- **Hands-on fixture checks**: Execute end-to-end verification on small samples using `RESEARCH_BRIEF.md` pre-embedded fixtures or independently recomputable deterministic fixtures. Whenever two tokenizers or preprocessing pipelines interact, map indices back to raw text to verify exact alignment.
+- **Hands-on fixture checks**: Execute end-to-end verification on small samples using `RESEARCH_BRIEF.md` pre-embedded fixtures or independently recomputable deterministic fixtures. For matrices exercise each approved configuration on fixtures and record branch-specific evidence. Whenever two tokenizers or preprocessing pipelines interact, map indices back to raw text to verify exact alignment.
 - **Level requirements**:
   - `LIGHT_E` (exploration probes): verify input/label alignment (raw text, tokenizer version, token IDs, character spans, labels, masks, truncation/padding, zero leakage), verify data splits and independently recompute the primary metric formula/denominator/direction on known answers, and—whenever a probe adds or alters a loss or scoring path—spot-check the training and inference path.
   - `FULL_E` (formal comparisons, `broaden-claim`, `final-gate`): all `LIGHT_E` checks, plus full evaluation contract (baseline config parity, tie handling, threshold provenance) and a single-batch trace confirming tensor shapes, loss values, updated vs. frozen/detached gradients, and intended train-vs-inference scoring parity or differences.

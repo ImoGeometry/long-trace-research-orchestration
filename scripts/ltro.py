@@ -15,12 +15,19 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 import uuid
+
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+
+if __package__:
+    from . import experiments, knowledge, storage
+else:
+    import experiments, knowledge, storage
 
 try:
     import fcntl  # type: ignore[attr-defined]
@@ -59,9 +66,9 @@ ALLOWED_MARK_TRANSITIONS: dict[str, set[str]] = {
 }
 VERDICTS = ("ACCEPT", "REJECT")
 E_LEVELS = ("LIGHT_E", "FULL_E")
-EVIDENCE_STRENGTHS = ("clue", "local_empirical", "broadened_check", "final_benchmark")
+EVIDENCE_STRENGTHS = ("clue", "local_empirical", "broadened_check")
 FINDING_STATUSES = ("SUPPORTED", "CONFLICTED", "UNRESOLVED", "SYNTHESIS_CLUE")
-FINDING_KINDS = ("empirical", "explanation", "clue", "invalidation", "holdout")
+FINDING_KINDS = ("empirical", "explanation", "clue")
 RUBRIC_GRADES = ("PASS", "FAIL", "MISSING_EVIDENCE")
 CLAIM_TYPES = ("effectiveness", "scope_broadening", "mechanistic_attribution")
 T_BLOCKING_CATEGORIES = ("logic_math_break", "definition_degeneracy", "head_on_contradiction")
@@ -365,14 +372,12 @@ def load_json_file(path: Path, schema_name: str | None = None) -> Any:
 
 
 def ledger_path(project: Path) -> Path:
-    return project / ".ltro" / "ledger.json"
+    return storage.path(project)
 
 
 def load_ledger(project: Path) -> dict[str, Any]:
-    lp = ledger_path(project)
-    if not lp.is_file():
-        raise GuardError(f"Not an initialized ltro project (missing {lp}). Run `ltro.py init` first.")
-    return json.loads(lp.read_text(encoding="utf-8"))
+    storage.recover(project)
+    return storage.load(project)
 
 
 def next_id(ledger: dict[str, Any], counter_key: str, prefix: str) -> str:
@@ -672,9 +677,9 @@ def snapshot_protected_files(
             for rec in ledger.get("e_accepts", {}).values():
                 if rec.get("status") == "VALID":
                     raw_paths.extend(rec["fingerprint"].get("code_files", []))
-                    cfg = rec["fingerprint"].get("config_file")
-                    if cfg:
-                        raw_paths.append(cfg)
+                    for fp in e_branches(rec).values():
+                        if fp.get("config_file"):
+                            raw_paths.append(fp["config_file"])
         for raw in raw_paths:
             p = Path(raw)
             if not p.is_absolute():
@@ -698,8 +703,10 @@ def _sync_managed_file_snapshots(
     for task in ledger.get("dispatches", {}).values():
         if task.get("status") == "COLLECTED":
             continue
-        snaps = task.get("guard_snapshots", {})
+        snaps = task.setdefault("guard_snapshots", {})
         if rel_name not in snaps:
+            # A managed view missing at dispatch will first appear during this save.
+            snaps[rel_name] = post_hash
             continue
         expected = snaps[rel_name]
         if pre_hash is None or expected != pre_hash:
@@ -733,6 +740,48 @@ def e_level_satisfies(have_level: str, required_level: str) -> bool:
     return have_level == "FULL_E"
 
 
+def e_branches(rec):
+    return rec.get("branches") or {"default": rec["fingerprint"]}
+
+
+def plan_e(project, code_paths, configs, keys, data_ref, eval_ref):
+    if not data_ref.strip() or not eval_ref.strip():
+        raise GuardError("Gate E dispatch requires --data-ref and --eval-ref.")
+    branches = {}
+    seen = set()
+    for branch, cfg in configs.items():
+        validate_safe_id(branch, "branch")
+        fp = compute_e_fingerprint(project, code_paths, cfg, keys, data_ref, eval_ref)
+        if fp["combined"] in seen:
+            raise GuardError(f"Duplicate Gate E branch after seed stripping: {branch}.")
+        seen.add(fp["combined"])
+        branches[branch] = fp
+    return branches
+
+
+def verify_task_e(project, ledger, task):
+    if task["node"] == "gate-e":
+        plan = task.get("e_plan")
+        if not plan:
+            raise GuardError("Missing Gate E dispatch plan. Dispatch a fresh review.")
+        fp = next(iter(plan["branches"].values()))
+        current = plan_e(project, plan["code_paths"], plan["configs"], fp["seed_keys"], fp["data_ref"], fp["eval_ref"])
+        if current != plan["branches"]:
+            raise GuardError("Gate E branch fingerprint changed since dispatch.")
+    if task["node"] != "experiment" or task.get("re_analysis_only"):
+        return
+    binding = task.get("e_binding")
+    if not binding:
+        raise GuardError("No recorded Gate E binding. Dispatch a fresh experiment.")
+    fp = binding["fingerprint"]
+    ok, msg, rec = check_e_coverage(
+        project, ledger, task["e_accept_id"], binding["required_level"], task["code_paths"],
+        task["config_file"], fp["seed_keys"], fp["data_ref"], fp["eval_ref"],
+    )
+    if not ok or rec["e_binding"] != binding:
+        raise GuardError("Gate E binding changed since dispatch. " + msg)
+
+
 def check_e_coverage(
     project: Path,
     ledger: dict[str, Any],
@@ -756,14 +805,18 @@ def check_e_coverage(
             rec,
         )
     expected = rec["fingerprint"]
-    eff_seed_keys = seed_keys if seed_keys is not None else (expected.get("seed_keys") or list(DEFAULT_SEED_KEYS))
+    eff_seed_keys = expected.get("seed_keys", list(DEFAULT_SEED_KEYS))
+    if seed_keys is not None and set(seed_keys) != set(eff_seed_keys):
+        return False, "Cannot override the accepted Gate E --seed-keys policy.", rec
     fp = compute_e_fingerprint(
         project, code_paths, config_file, eff_seed_keys, data_ref, eval_ref, require_code_paths=True
     )
     mismatches: list[str] = []
     if fp["code_hash"] != expected["code_hash"]:
         mismatches.append("code_hash")
-    if fp["config_hash"] != expected["config_hash"]:
+    matched = next((name for name, branch in e_branches(rec).items()
+                    if fp["config_hash"] == branch["config_hash"]), None)
+    if matched is None:
         mismatches.append("config_hash (non-seed config changed)")
     if fp["data_ref"] != expected["data_ref"]:
         mismatches.append(f"data_ref (`{fp['data_ref']}` != `{expected['data_ref']}`)")
@@ -775,42 +828,45 @@ def check_e_coverage(
             f"Gate E ACCEPT `{e_accept_id}` does not cover current run; mismatches: {', '.join(mismatches)}.",
             rec,
         )
-    return True, f"Covered by valid `{e_accept_id}` ({rec['level']}; same-scope seed variations permitted).", rec
+    binding = {
+        "branch": matched, "required_level": required_level, "fingerprint": fp,
+        "config_sha256": sha256_path(project, config_file) if config_file else "NONE",
+    }
+    return True, f"Covered by valid {e_accept_id} ({rec['level']}, branch {matched}).", {**rec, "e_binding": binding}
 
 
-def append_findings_line(
-    project: Path,
-    ledger: dict[str, Any],
-    entry_id: str,
-    source: str,
-    target: str,
-    kind: str,
-    expectation: str,
-    observation: str,
-    strength: str,
-    status: str,
-    evidence_path: str,
-) -> None:
+def finding_row(entry: dict, *, legacy: bool = False) -> str:
     def esc(s: str) -> str:
         return s.replace("|", "\\|").replace("\n", " ").strip()
 
-    row = (
-        f"| {esc(entry_id)} ({esc(source)}) | {esc(target)} | {esc(kind)} | "
-        f"{esc(expectation)} | {esc(observation)} | `{esc(strength)}` | `{esc(status)}` | "
-        f"`{esc(evidence_path)}` |\n"
+    target = entry["target"]
+    evidence = entry["evidence_path"]
+    status = entry["status"]
+    if not legacy:
+        if entry.get("topic"):
+            target += f" · topic={entry['topic']}"
+        runs = entry.get("linked_runs") or ([entry["linked_run"]] if entry.get("linked_run") else [])
+        if runs:
+            evidence += " · linked_runs=" + ", ".join(runs)
+        for kind, ids in entry.get("relations", {}).items():
+            if ids:
+                evidence += f" · {kind}=" + ", ".join(ids)
+        for flag in ("legacy_unverified", "invalidated"):
+            if entry.get(flag):
+                status += f" [{flag.upper()} — not valid evidence]"
+    return (
+        f"| {esc(entry['finding_id'])} ({esc(entry['source'])}) | {esc(target)} | {esc(entry['kind'])} | "
+        f"{esc(entry['expectation'])} | {esc(entry['observation'])} | `{esc(entry['strength'])}` | "
+        f"`{esc(status)}` | `{esc(evidence)}` |\n"
     )
-    fp = project / "findings.md"
-    pre_hash = sha256_file(fp) if fp.is_file() else None
-    if not fp.is_file():
-        tpl = (RESOURCES_DIR / "findings.template.md").read_text(encoding="utf-8")
-        atomic_write_text(fp, tpl)
-    with fp.open("a", encoding="utf-8") as fh:
-        fh.write(row)
-    post_hash = sha256_file(fp)
-    _sync_managed_file_snapshots(ledger, "findings.md", pre_hash, post_hash)
 
 
-def render_state_md(project: Path, ledger: dict[str, Any]) -> None:
+def render_findings_md(ledger: dict) -> str:
+    template = (RESOURCES_DIR / "findings.template.md").read_text(encoding="utf-8")
+    return template.rstrip() + "\n" + "".join(finding_row(entry) for entry in ledger["findings"])
+
+
+def render_state_md(project: Path, ledger: dict[str, Any]) -> str:
     lines: list[str] = [
         "# STATE.md",
         "",
@@ -885,7 +941,10 @@ def render_state_md(project: Path, ledger: dict[str, Any]) -> None:
         for a in revoked_alerts[-6:]:
             lines.append(f"- `{a['timestamp']}` {a['message']}")
 
-    lines.extend(["", "## Latest Gate T Diagnostics & Findings"])
+    lines.extend(["", "## Current evidence and counterexamples"])
+    context = knowledge.Evidence(ledger, project, sha256_file).context()
+    lines.extend(["- " + row for row in knowledge.describe(context)] or ["_No current findings._"])
+    lines.extend(["", "## Gate T diagnostics"])
     t_diags = [
         (tid, th)
         for tid, th in ledger.get("gate_t_threads", {}).items()
@@ -896,32 +955,87 @@ def render_state_md(project: Path, ledger: dict[str, Any]) -> None:
             d = th["latest_diagnostics"]
             lines.append(
                 f"- `gate-t` `{tid}` (`{th['status']}`): Blind Areas: {d.get('blind_areas', '-')}; "
-                f"Innovation: {d.get('innovation_standard', '-')}; Orthogonality: {d.get('orthogonality', '-')}"
+                f"Innovation: {d.get('innovation_standard', '-')}; Orthogonality: {d.get('orthogonality', '-')}\n"
+                f"  - Competing explanations and controls: {d.get('competing_explanations_and_controls', '-')}"
             )
-    findings = ledger.get("findings", [])
-    if findings:
-        for f in findings[-5:]:
-            inv = " **[INVALIDATED]**" if f.get("invalidated") else ""
-            lines.append(
-                f"- `{f['finding_id']}` ({f['kind']}, `{f['strength']}`, `{f['status']}`){inv}: "
-                f"{f['target']} — {f['observation']}"
-            )
-    if not t_diags and not findings:
+    if not t_diags:
         lines.append("_None yet._")
 
     lines.extend(["", "## Last Decision / Next Action"])
     lines.append(f"- {ledger.get('next_action', 'Choose the highest-leverage next step.')}")
-    atomic_write_text(project / "STATE.md", "\n".join(lines) + "\n")
+    return "\n".join(lines) + "\n"
 
 
-def save_ledger(project: Path, ledger: dict[str, Any]) -> None:
-    ledger["updated_at"] = utc_now()
-    state_fp = project / "STATE.md"
-    pre_hash = sha256_file(state_fp) if state_fp.is_file() else None
-    render_state_md(project, ledger)
-    post_hash = sha256_file(state_fp)
-    _sync_managed_file_snapshots(ledger, "STATE.md", pre_hash, post_hash)
-    atomic_write_json(ledger_path(project), ledger)
+def save_ledger(project: Path, ledger: dict[str, Any], *, touch: bool = True) -> None:
+    if touch:
+        ledger["updated_at"] = utc_now()
+    views = {}
+    for name, text in (("STATE.md", render_state_md(project, ledger)), ("findings.md", render_findings_md(ledger))):
+        previous = storage.file_digest(project / name)
+        data = text.encode("utf-8")
+        _sync_managed_file_snapshots(ledger, name, previous, storage.digest(data))
+        views[name] = (previous, data)
+    storage.save(project, ledger, views)
+
+
+def output_path(project: Path, raw: str) -> Path:
+    fp = (project / raw).resolve()
+    if fp.is_relative_to(project / ".ltro") or fp in {project / name for name in (*storage.VIEWS, "RESEARCH_BRIEF.md")}:
+        raise GuardError(f"Reserved LTRO path: {fp}")
+    return fp
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    """Export a JSON snapshot to stdout or a new file."""
+    project = Path(args.project).resolve()
+    with project_lock(project, shared=True):
+        ledger = storage.load(project)
+        if args.out:
+            target = output_path(project, args.out)
+            if target.exists():
+                raise GuardError(f"Export destination exists: {target}")
+            atomic_write_json(target, ledger)
+        else:
+            print(json.dumps(ledger, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_rebuild(args: argparse.Namespace) -> int:
+    """Regenerate Markdown views and retain guard violations."""
+    project = Path(args.project).resolve()
+    with project_lock(project):
+        storage.recover(project, rebuilding=True)
+        ledger = storage.load(project)
+        save_ledger(project, ledger, touch=False)
+    print("Rebuilt STATE.md and findings.md")
+    return 0
+
+
+def cmd_migrate(args: argparse.Namespace) -> int:
+    """Migrate a v3 JSON ledger into a new SQLite database."""
+    project = Path(args.project).resolve()
+    with project_lock(project):
+        try:
+            ledger = storage.read_legacy(project)
+            for task in ledger["dispatches"].values():
+                if task["status"] != "COLLECTED":
+                    if not all(name in task.get("guard_snapshots", {}) for name in storage.VIEWS):
+                        raise GuardError(f"Incomplete v3 guard snapshots for {task['task_id']}")
+                    violations = verify_snapshot_guards(project, task)
+                    if violations:
+                        raise GuardError("v3 protected-file mismatch: " + ", ".join(violations))
+            history = project / "findings.md"
+            if history.is_file():
+                lines = history.read_text(encoding="utf-8").splitlines()
+                header = next((i for i, line in enumerate(lines) if line.startswith("|---|")), None)
+                rows = [line for line in lines[header + 1:] if line.strip()] if header is not None else None
+                if rows != [finding_row(f, legacy=True).rstrip() for f in ledger["findings"]]:
+                    raise GuardError("v3 findings.md and ledger.json disagree. Resolve before migrating.")
+            save_ledger(project, ledger, touch=False)
+        except (ValueError, TypeError, AttributeError, KeyError) as exc:
+            raise GuardError(f"Malformed v3 ledger: {exc}") from exc
+    print("Migrated v3 ledger to SQLite. Original ledger.json retained.")
+    return 0
 
 
 def _check_active_task(task: dict[str, Any] | None, expected_node: str, task_id: str) -> None:
@@ -982,6 +1096,13 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     with project_lock(project, shared=False, create=True):
         lp = ledger_path(project)
+        if storage.legacy_path(project).exists() and not lp.exists():
+            raise GuardError("Legacy ledger.json detected. Run `ltro.py migrate --project <path>` first.")
+        if not lp.exists() and not args.force and (project / "findings.md").is_file():
+            history = (project / "findings.md").read_text(encoding="utf-8")
+            template = (RESOURCES_DIR / "findings.template.md").read_text(encoding="utf-8")
+            if history.strip() and history.strip() != template.strip():
+                raise GuardError("Existing findings.md contains unmanaged history. Move it before initializing.")
         if lp.exists() and not args.force:
             return fail(f"Project already initialized at {project} (pass --force to reinitialize).")
 
@@ -996,7 +1117,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         }
 
         ledger: dict[str, Any] = {
-            "schema_version": 3,
+            "schema_version": storage.VERSION,
             "research_question": args.question.strip(),
             "rubrics_ref": args.rubrics_ref,
             "budget": args.budget.strip(),
@@ -1028,10 +1149,6 @@ def cmd_init(args: argparse.Namespace) -> int:
                 .replace("{{HOLDOUT_SPLITS}}", ", ".join(splits) if splits else "TBD")
             )
             atomic_write_text(brief_path, brief_text)
-
-        findings_path = project / "findings.md"
-        if not findings_path.exists() or args.force:
-            atomic_write_text(findings_path, (RESOURCES_DIR / "findings.template.md").read_text(encoding="utf-8"))
 
         save_ledger(project, ledger)
     print(f"Initialized ltro workspace at {project}")
@@ -1069,6 +1186,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         "holdout_splits": ledger["holdout_splits"],
         "alerts": ledger.get("alerts", [])[-5:],
         "findings_count": len(ledger.get("findings", [])),
+        "context": knowledge.Evidence(ledger, project, sha256_file).context(),
     }
 
     if args.json:
@@ -1091,6 +1209,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     print("Holdout Splits:")
     for name, info in ledger["holdout_splits"].items():
         print(f"  - {name}: {info['status']} (sealed={info.get('sealed_path') or '-'})")
+    for row in knowledge.describe(summary["context"]):
+        print(f"  - {row}")
     if summary["alerts"]:
         print("Recent Alerts:")
         for a in summary["alerts"]:
@@ -1106,6 +1226,31 @@ def cmd_budget(args: argparse.Namespace) -> int:
         save_ledger(project, ledger)
     print(f"Updated remaining budget -> {ledger['budget']}")
     return 0
+
+
+def verified_freeze(project, ledger, freeze_id):
+    """Apply the same eligibility checks at dispatch, start, collection and delivery."""
+    fr = ledger["freezes"].get(freeze_id)
+    if not fr:
+        raise GuardError(f"Unknown freeze manifest `{freeze_id}`.")
+    if fr.get("invalidated"):
+        raise GuardError(f"Freeze `{freeze_id}` was invalidated by post-hoc bug revocation or holdout downgrade.")
+    freeze_errs = verify_freeze_integrity(project, fr)
+    if freeze_errs:
+        raise GuardError("Freeze integrity check failed for `gate-f`:\n  - " + "\n  - ".join(freeze_errs))
+    e_rec = ledger["e_accepts"].get(fr["e_accept_id"])
+    if not e_rec or e_rec["status"] != "VALID" or e_rec["level"] != "FULL_E":
+        raise GuardError(f"Freeze `{freeze_id}` lacks a VALID `FULL_E` ACCEPT (`{fr['e_accept_id']}`).")
+    run_rec = ledger["runs"].get(fr["benchmark_run_id"])
+    if not run_rec or run_rec["status"] != "COMPLETED" or run_rec.get("invalidated") or not run_rec.get("is_holdout"):
+        raise GuardError(f"Freeze `{freeze_id}` benchmark run `{fr['benchmark_run_id']}` is not COMPLETED, holdout, & valid.")
+    sp = ledger["holdout_splits"].get(fr["holdout_split"])
+    if not sp or sp["status"] == "DOWNGRADED_TO_EXPLORE":
+        raise GuardError(f"Freeze `{freeze_id}` holdout split `{fr['holdout_split']}` is contaminated/downgraded.")
+
+    if run_rec.get("bug_flag") or run_rec.get("legacy_unverified") or not run_rec.get("e_binding"):
+        raise GuardError("Benchmark run is flagged or lacks verified provenance.")
+    return fr, e_rec, sp
 
 
 def cmd_dispatch(args: argparse.Namespace) -> int:
@@ -1125,7 +1270,18 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         freeze_id = validate_safe_id(args.freeze_id, "freeze-id") if args.freeze_id else ""
         holdout_split = validate_safe_id(args.holdout_split, "holdout-split") if args.holdout_split else ""
         extra_guard_paths: list[str] = list(args.code_paths or [])
+        binding_fields = {}
+        if args.config_matrix and (node != "gate-e" or args.config_file):
+            return fail("--config-matrix is exclusive to gate-e and replaces --config-file.")
         rereview_round = 0
+
+        sources = list(dict.fromkeys(args.source_run))
+        if args.re_analysis_only and (node != "experiment" or not sources or args.e_accept_id):
+            return fail("re-analysis-only requires an experiment, --source-run and no --e-accept-id.")
+        if sources and not args.re_analysis_only:
+            return fail("--source-run applies to --re-analysis-only.")
+        graph = knowledge.Evidence(ledger, project, sha256_file)
+        graph.verify_runs(sources)
 
         if node == "gate-t":
             if not target_id:
@@ -1163,6 +1319,20 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             if not target_id or not args.e_level:
                 return fail("`gate-e` dispatch requires `--target-id <impl-id>` and `--e-level <LIGHT_E|FULL_E>`.")
             hash_code_paths(project, extra_guard_paths, require_nonempty=True)
+            configs = {"default": args.config_file or ""}
+            if args.config_matrix:
+                configs = experiments.read_object(project / args.config_matrix)
+                if not all(map(_is_nonempty_str, configs.values())):
+                    return fail("Expected a map of branch IDs to config file paths.")
+                extra_guard_paths.extend([args.config_matrix, *configs.values()])
+            keys = _parse_seed_keys_arg(args.seed_keys)
+            branches = plan_e(project, args.code_paths, configs, list(DEFAULT_SEED_KEYS) if keys is None else keys,
+                              args.data_ref, args.eval_ref)
+            binding_fields["e_plan"] = {
+                "configs": configs, "code_paths": args.code_paths, "branches": branches, "matrix": args.config_matrix,
+            }
+            gate_ctx_parts.append(f"configs={configs} data={args.data_ref} eval={args.eval_ref} "
+                                  f"seed_keys={next(iter(branches.values()))['seed_keys']}")
             for existing in ledger["dispatches"].values():
                 if existing["node"] == "gate-e" and existing.get("target_id") == target_id and existing["status"] != "COLLECTED":
                     return fail(
@@ -1230,6 +1400,9 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                 )
                 if not ok:
                     return fail(msg)
+                binding_fields["e_binding"] = rec["e_binding"]
+                gate_ctx_parts.append(f"branch={rec['e_binding']['branch']} config={args.config_file or 'NONE'} "
+                                      f"data={args.data_ref} eval={args.eval_ref}")
                 if holdout_split:
                     sp = ledger["holdout_splits"].get(holdout_split)
                     if not sp:
@@ -1259,23 +1432,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                 return fail("`gate-f` dispatch must use `--intent final-gate`.")
             if not freeze_id:
                 return fail("`gate-f` dispatch requires `--freeze-id <F-FREEZE-ID>` (run `ltro.py freeze-f` first).")
-            fr = ledger["freezes"].get(freeze_id)
-            if not fr:
-                return fail(f"Unknown freeze manifest `{freeze_id}`.")
-            if fr.get("invalidated"):
-                return fail(f"Freeze `{freeze_id}` was invalidated by post-hoc bug revocation or holdout downgrade.")
-            freeze_errs = verify_freeze_integrity(project, fr)
-            if freeze_errs:
-                return fail("Freeze integrity check failed before `gate-f` dispatch:\n  - " + "\n  - ".join(freeze_errs))
-            e_rec = ledger["e_accepts"].get(fr["e_accept_id"])
-            if not e_rec or e_rec["status"] != "VALID" or e_rec["level"] != "FULL_E":
-                return fail(f"Freeze `{freeze_id}` lacks a VALID `FULL_E` ACCEPT (`{fr['e_accept_id']}`).")
-            run_rec = ledger["runs"].get(fr["benchmark_run_id"])
-            if not run_rec or run_rec["status"] != "COMPLETED" or run_rec.get("invalidated") or not run_rec.get("is_holdout"):
-                return fail(f"Freeze `{freeze_id}` benchmark run `{fr['benchmark_run_id']}` is not COMPLETED, holdout, & valid.")
-            sp = ledger["holdout_splits"].get(fr["holdout_split"])
-            if not sp or sp["status"] == "DOWNGRADED_TO_EXPLORE":
-                return fail(f"Freeze `{freeze_id}` holdout split `{fr['holdout_split']}` is contaminated/downgraded.")
+            fr, e_rec, sp = verified_freeze(project, ledger, freeze_id)
             cand_guard = (
                 fr.get("candidate_ref", "")
                 if fr.get("frozen_hashes", {}).get("candidate_artifact_sha256", "NONE") not in ("", "NONE")
@@ -1289,7 +1446,6 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                 fr.get("e_config_file", ""),
                 cand_guard,
                 *e_rec["fingerprint"].get("code_files", []),
-                e_rec["fingerprint"].get("config_file", ""),
             ):
                 if p_ref and p_ref != "NONE" and p_ref not in extra_guard_paths:
                     extra_guard_paths.append(p_ref)
@@ -1305,11 +1461,14 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         task_id = next_id(ledger, "task", "T")
         status = "PLANNED" if args.plan_only else "IN_PROGRESS"
         task_record: dict[str, Any] = {
+            **binding_fields,
             "task_id": task_id,
             "node": node,
             "intent": intent,
             "status": status,
             "question_scope": args.question_scope.strip(),
+            "decision_at_stake": args.decision_at_stake.strip(),
+            "source_runs": sources,
             "expected_gate_context": "; ".join(gate_ctx_parts),
             "evidence": (args.evidence or "").strip(),
             "target_id": target_id,
@@ -1328,17 +1487,36 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             "created_at": utc_now(),
             "updated_at": utc_now(),
         }
+        # Preserve the 5-line packet. Only Center's explicit citations are hard dependencies.
+        cited = list(dict.fromkeys(args.cite))
+        context = graph.context(args.topic or target_id or args.question_scope, cited, max(6, len(cited)))
+        task_record["finding_ids"] = cited
+        task_record["context_ids"] = [row["id"] for row in context["findings"]]
+        task_record["topic"] = args.topic
+        snippets = knowledge.describe(context)
+        if sources:
+            snippets.insert(0, "Sources " + ", ".join(f"{s}={ledger['runs'][s]['artifact']}" for s in sources))
+        theory_id = args.theory or target_id
+        thread = ledger["gate_t_threads"].get(theory_id)
+        if args.theory and not thread:
+            return fail(f"Unknown Gate T theory: {args.theory}")
+        if thread:
+            task_record["theory_id"] = theory_id
+            diagnostic = thread["latest_diagnostics"].get("competing_explanations_and_controls")
+            if diagnostic:
+                snippets.append(f"{theory_id} rival controls: {knowledge.compact(diagnostic, 400)}")
+        if snippets:
+            task_record["evidence"] = " | ".join(filter(None, [task_record["evidence"], *snippets]))
         ledger["dispatches"][task_id] = task_record
         ledger["current_intent"] = intent
         ledger["current_position"] = f"NODE_RUNNING:{node}" if status == "IN_PROGRESS" else f"PLANNED:{node}"
         if args.decision_at_stake:
             ledger["next_action"] = f"Dispatched {task_id} ({node}): decision at stake — {args.decision_at_stake}"
-        save_ledger(project, ledger)
-
+        out_path = output_path(project, args.out) if args.out else None
         task_record["guard_snapshots"] = snapshot_protected_files(
             project, node, ledger, extra_guard_paths, args.config_file
         )
-        atomic_write_json(ledger_path(project), ledger)
+        save_ledger(project, ledger)
 
         dispatch_header = "\n".join(
             [
@@ -1361,10 +1539,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             f"## Dispatch\n\n"
             f"```text\n{dispatch_header}\n```\n"
         )
-    if args.out:
-        out_path = Path(args.out)
-        if not out_path.is_absolute():
-            out_path = project / out_path
+    if out_path is not None:
         atomic_write_text(out_path, packet)
         print(f"Dispatched {task_id} ({node}, {status}) -> packet written to {out_path}")
     else:
@@ -1382,17 +1557,32 @@ def cmd_mark(args: argparse.Namespace) -> int:
 
         cur = task["status"]
         nxt = args.status
+        if args.discard_reason:
+            if (cur, nxt) != ("PLANNED", "COLLECTED") or not args.discard_reason.strip() or args.deliverable:
+                return fail("Discard only a PLANNED task with --status COLLECTED and a reason, without a deliverable.")
+            task.update(status=nxt, discarded_reason=args.discard_reason.strip(), updated_at=utc_now())
+            ledger["current_position"] = "SELECTING"
+            save_ledger(project, ledger)
+            print(f"Discarded plan {args.task} without recording a run or verdict.")
+            return 0
         if nxt not in ALLOWED_MARK_TRANSITIONS.get(cur, set()):
             return fail(f"Illegal status transition for `{args.task}`: `{cur}` -> `{nxt}`.")
 
         if cur == "COLLECTED" and nxt == "COLLECTED":
+            if task.get("discarded_reason") and args.deliverable:
+                return fail("A discarded plan cannot receive a deliverable.")
             if args.deliverable and not task.get("deliverable"):
                 task["deliverable"] = args.deliverable
                 save_ledger(project, ledger)
             print(f"Task {args.task} already COLLECTED (no-op).")
             return 0
 
-        if nxt in ("PENDING_COLLECTION", "COLLECTED") and not args.skip_guard_check:
+        if nxt == "IN_PROGRESS":
+            check_dependencies(project, ledger, task)
+            if task["node"] == "gate-f":
+                verified_freeze(project, ledger, task["freeze_id"])
+            verify_task_e(project, ledger, task)
+        if nxt == "IN_PROGRESS" or (nxt in ("PENDING_COLLECTION", "COLLECTED") and not args.skip_guard_check):
             violations = verify_snapshot_guards(project, task)
             if violations:
                 return fail("Protected-file guard violation detected:\n  - " + "\n  - ".join(violations))
@@ -1404,20 +1594,7 @@ def cmd_mark(args: argparse.Namespace) -> int:
 
         if cur == "PLANNED" and nxt == "IN_PROGRESS":
             ledger["current_position"] = f"NODE_RUNNING:{task['node']}"
-            save_ledger(project, ledger)
-            task["guard_snapshots"] = snapshot_protected_files(
-                project,
-                task["node"],
-                ledger,
-                task.get("code_paths", []),
-                task.get("config_file") or None,
-            )
-            task["guard_violations"] = []
-            atomic_write_json(ledger_path(project), ledger)
-            print(f"Marked {args.task} -> {nxt}")
-            return 0
-
-        if nxt == "COLLECTED":
+        elif nxt == "COLLECTED":
             ledger["current_position"] = "SELECTING"
         elif nxt == "PENDING_COLLECTION":
             ledger["current_position"] = f"PENDING_COLLECTION:{task['node']}"
@@ -1432,6 +1609,7 @@ def cmd_record_t(args: argparse.Namespace) -> int:
         ledger = load_ledger(project)
         task = ledger["dispatches"].get(args.task)
         _check_active_task(task, "gate-t", args.task)
+        check_dependencies(project, ledger, task)
 
         target_id = validate_safe_id(args.target_id, "target-id")
         if target_id != task.get("target_id"):
@@ -1583,6 +1761,7 @@ def cmd_record_e(args: argparse.Namespace) -> int:
         ledger = load_ledger(project)
         task = ledger["dispatches"].get(args.task)
         _check_active_task(task, "gate-e", args.task)
+        check_dependencies(project, ledger, task)
 
         target_id = validate_safe_id(args.target_id, "target-id")
         if target_id != task.get("target_id"):
@@ -1608,23 +1787,22 @@ def cmd_record_e(args: argparse.Namespace) -> int:
                 f"Round mismatch for `{target_id}`: expected {int(existing_thread['last_round']) + 1}, got {r}."
             )
 
-        seed_keys = _parse_seed_keys_arg(args.seed_keys) or list(DEFAULT_SEED_KEYS)
-        fp = compute_e_fingerprint(
-            project,
-            args.code_paths or [],
-            args.config_file,
-            seed_keys,
-            args.data_ref,
-            args.eval_ref,
-            require_code_paths=True,
-        )
-
-        snaps = task.get("guard_snapshots", {})
-        unguarded = [f for f in fp["code_files"] if f not in snaps]
-        if fp["config_file"] and fp["config_file"] not in snaps:
-            unguarded.append(fp["config_file"])
-        if unguarded:
-            return fail("Recorded files were not guarded in the `gate-e` dispatch snapshot: " + ", ".join(unguarded))
+        verify_task_e(project, ledger, task)
+        plan = task["e_plan"]
+        branches = plan["branches"]
+        fp = next(iter(branches.values()))
+        keys = _parse_seed_keys_arg(args.seed_keys)
+        if keys is not None and set(keys) != set(fp["seed_keys"]):
+            return fail("Cannot change --seed-keys after Gate E dispatch.")
+        if plan["matrix"] and args.config_file:
+            return fail("Cannot replace the dispatched matrix with --config-file.")
+        configs = plan["configs"] if plan["matrix"] else {"default": args.config_file or ""}
+        if branches != plan_e(project, args.code_paths, configs, fp["seed_keys"], args.data_ref, args.eval_ref):
+            return fail("Recorded Gate E scope differs from the dispatch plan.")
+        evidence = experiments.read_object(project / args.branch_evidence) if args.branch_evidence else {}
+        if plan["matrix"] and args.verdict == "ACCEPT":
+            if evidence.keys() != branches.keys() or not all(map(_is_nonempty_str, evidence.values())):
+                return fail("Matrix ACCEPT requires --branch-evidence for every dispatched branch.")
 
         blocking: list[dict[str, Any]] = []
         if args.blocking_json:
@@ -1671,6 +1849,8 @@ def cmd_record_e(args: argparse.Namespace) -> int:
             "verdict": args.verdict,
             "slice": args.slice.strip(),
             "fingerprint": fp,
+            "branches": branches,
+            "branch_evidence": evidence,
             "evidence": args.evidence.strip(),
             "blocking": blocking,
             "advisory": args.advisory or "",
@@ -1691,6 +1871,7 @@ def cmd_record_e(args: argparse.Namespace) -> int:
                 "status": "VALID",
                 "slice": args.slice.strip(),
                 "fingerprint": fp,
+                "branches": branches,
                 "receipt_path": str(receipt_path.relative_to(project).as_posix()),
                 "timestamp": utc_now(),
             }
@@ -1749,24 +1930,9 @@ def cmd_revoke_e(args: argparse.Namespace) -> int:
         if th and th.get("status") == "ACCEPTED":
             th["status"] = "REVOKED"
 
-        inv_runs: list[str] = []
-        affected_holdouts: set[str] = set()
-        for run_id, r in ledger["runs"].items():
-            if r.get("e_accept_id") == args.e_accept_id:
-                r["invalidated"] = True
-                r["invalidated_by"] = args.e_accept_id
-                inv_runs.append(run_id)
-                if r.get("is_holdout") and r.get("holdout_split"):
-                    affected_holdouts.add(r["holdout_split"])
-
-        inv_findings: list[str] = []
-        for f in ledger["findings"]:
-            if f.get("linked_e_accept") == args.e_accept_id or (
-                f.get("linked_run") and f.get("linked_run") in inv_runs
-            ):
-                f["invalidated"] = True
-                f["invalidated_by"] = args.e_accept_id
-                inv_findings.append(f["finding_id"])
+        inv_runs, inv_findings = knowledge.revoke(ledger, args.e_accept_id)
+        affected_holdouts = {ledger["runs"][rid]["holdout_split"] for rid in inv_runs
+                             if ledger["runs"][rid].get("holdout_split")}
 
         inv_freezes: list[str] = []
         for fid, fr in ledger["freezes"].items():
@@ -1825,22 +1991,23 @@ def cmd_revoke_e(args: argparse.Namespace) -> int:
                 "timestamp": utc_now(),
             }
         )
-        append_findings_line(
-            project,
-            ledger,
-            fid,
-            "revoke-e",
-            args.e_accept_id,
-            "invalidation",
-            "Previously accepted implementation",
-            msg,
-            "local_empirical",
-            "CONFLICTED",
-            args.evidence.strip(),
-        )
         save_ledger(project, ledger)
     print(f"[REVOKED] {msg}")
     return 0
+
+
+def check_dependencies(project, ledger, task):
+    graph = knowledge.Evidence(ledger, project, sha256_file)
+    if task.get("re_analysis_only") and not task.get("source_runs"):
+        raise GuardError("Missing original runs for re-analysis. Dispatch with --source-run.")
+    graph.verify_runs(task.get("source_runs", []))
+    graph.require(task.get("finding_ids", []))
+    split = task.get("holdout_split")
+    if task["node"] == "experiment" and split and ledger["holdout_splits"].get(split, {}).get("status") != "FRESH":
+        raise GuardError(f"Holdout {split} is no longer fresh.")
+    eid = task.get("e_accept_id")
+    if eid and ledger["e_accepts"].get(eid, {}).get("status") != "VALID":
+        raise GuardError(f"Gate E {eid} is no longer valid.")
 
 
 def cmd_record_run(args: argparse.Namespace) -> int:
@@ -1861,6 +2028,10 @@ def cmd_record_run(args: argparse.Namespace) -> int:
                 + "\n  - ".join(violations)
             )
 
+        if args.status in ("COMPLETED", "EARLY_STOPPED"):
+            if args.bug_note:
+                return fail("Use HALTED_BUG or FAILED for a run with --bug-note.")
+            check_dependencies(project, ledger, task)
         task_split = task.get("holdout_split", "")
         arg_split = validate_safe_id(args.holdout_split, "holdout-split") if args.holdout_split else ""
         if task.get("re_analysis_only"):
@@ -1880,6 +2051,13 @@ def cmd_record_run(args: argparse.Namespace) -> int:
         is_holdout = bool(split or task["intent"] == "final-gate")
         sealed_path_rel = ""
 
+        if args.status == "EARLY_STOPPED":
+            if is_holdout or task.get("re_analysis_only") or not args.stop_reason.strip():
+                return fail("EARLY_STOPPED requires a development run, --stop-reason and partial --artifact.")
+        elif args.stop_reason:
+            return fail("--stop-reason applies only to EARLY_STOPPED.")
+        if not is_holdout and (args.artifact or args.status in ("COMPLETED", "EARLY_STOPPED")):
+            knowledge.dev_file(project, args.artifact)
         if is_holdout:
             if not split:
                 return fail("Holdout / `final-gate` runs require a dispatched `--holdout-split`.")
@@ -1918,6 +2096,8 @@ def cmd_record_run(args: argparse.Namespace) -> int:
             "task_id": args.task,
             "e_accept_id": e_id,
             "re_analysis_only": bool(task.get("re_analysis_only")),
+            "source_runs": task.get("source_runs", []),
+            "stop_reason": args.stop_reason.strip(),
             "status": args.status,
             "is_holdout": is_holdout,
             "holdout_split": split,
@@ -1928,6 +2108,17 @@ def cmd_record_run(args: argparse.Namespace) -> int:
             "invalidated": False,
             "timestamp": utc_now(),
         }
+        verify_task_e(project, ledger, task)
+        if not task.get("re_analysis_only"):
+            run_record["e_binding"] = task["e_binding"]
+        artifact = run_record["artifact"]
+        run_record["artifact_sha256"] = sha256_path(project, artifact) if artifact else ""
+        if args.manifest:
+            if is_holdout or task.get("re_analysis_only"):
+                return fail("--manifest is restricted to new development runs.")
+            run_record["manifest"], run_record["artifact_files"] = experiments.read_manifest(
+                project, args.manifest, task["e_binding"], sha256_file
+            )
         ledger["runs"][run_id] = run_record
 
         if run_record["bug_flag"]:
@@ -1948,6 +2139,28 @@ def cmd_record_run(args: argparse.Namespace) -> int:
         else f"artifact={run_record['artifact'] or '-'}"
     )
     print(f"Recorded run `{run_id}` ({args.status}; {mode_tag})")
+    return 0
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    project = Path(args.project).resolve()
+    runs = []
+    exclusions = []
+    with project_lock(project, shared=True):
+        ledger = load_ledger(project)
+        graph = knowledge.Evidence(ledger, project, sha256_file)
+        for run in ledger["runs"].values():
+            if run.get("is_holdout") or run.get("re_analysis_only") or run.get("manifest", {}).get("group") != args.group:
+                continue
+            if (run["status"] != "COMPLETED" or run.get("invalidated") or run.get("bug_flag")
+                    or ledger["e_accepts"].get(run["e_accept_id"], {}).get("status") != "VALID"):
+                exclusions.append(f"Excluded {run['run_id']} ({run['status']} or invalid evidence).")
+                continue
+            graph.verify_runs([run["run_id"]])
+            runs.append(run)
+    report = experiments.compare(args.group, runs)
+    report["limitations"].extend(exclusions)
+    print(json.dumps(report, indent=2 if not args.json else None, ensure_ascii=False))
     return 0
 
 
@@ -2000,19 +2213,6 @@ def cmd_downgrade_holdout(args: argparse.Namespace) -> int:
                 "timestamp": utc_now(),
             }
         )
-        append_findings_line(
-            project,
-            ledger,
-            fid,
-            "holdout-seal",
-            f"holdout:{split}",
-            "holdout",
-            "Independent holdout isolation",
-            obs,
-            "local_empirical",
-            "CONFLICTED",
-            sp.get("sealed_path") or "STATE.md",
-        )
         save_ledger(project, ledger)
     print(f"Downgraded holdout split `{split}` -> DOWNGRADED_TO_EXPLORE")
     return 0
@@ -2037,6 +2237,8 @@ def cmd_freeze_f(args: argparse.Namespace) -> int:
         run_rec = ledger["runs"].get(run_id)
         if not run_rec or run_rec["status"] != "COMPLETED" or run_rec.get("invalidated"):
             return fail(f"Benchmark run `{run_id}` must be COMPLETED and non-invalidated.")
+        if run_rec.get("bug_flag") or run_rec.get("legacy_unverified"):
+            return fail("A flagged or unverified benchmark run cannot be frozen.")
         if run_rec.get("re_analysis_only") or not run_rec.get("is_holdout"):
             return fail(f"Benchmark run `{run_id}` is not a sealed holdout run (dev/re-analysis runs cannot freeze for Gate F).")
         if run_rec.get("e_accept_id") != args.e_accept_id:
@@ -2107,7 +2309,12 @@ def cmd_freeze_f(args: argparse.Namespace) -> int:
         bench_sha = sha256_path(project, bench_art)
         rubrics_sha = sha256_path(project, rubrics_ref)
 
-        e_fp = e_rec["fingerprint"]
+        binding = run_rec.get("e_binding")
+        if not binding or bench_sha != run_rec.get("artifact_sha256") or bench_art != sp.get("sealed_path"):
+            return fail("Missing Gate E run binding or sealed artifact SHA-256 mismatch.")
+        e_fp = e_branches(e_rec).get(binding["branch"])
+        if not e_fp or e_fp["combined"] != binding["fingerprint"]["combined"]:
+            return fail("Benchmark run was not verified under this FULL_E branch.")
         cur_code_hash, _ = hash_code_paths(project, e_fp.get("code_files", []), require_nonempty=True)
         if cur_code_hash != e_fp["code_hash"]:
             return fail(
@@ -2115,7 +2322,7 @@ def cmd_freeze_f(args: argparse.Namespace) -> int:
             )
         e_cfg_file = e_fp.get("config_file", "")
         e_cfg_sha = "NONE"
-        e_seed_keys = e_fp.get("seed_keys") or list(DEFAULT_SEED_KEYS)
+        e_seed_keys = e_fp.get("seed_keys", list(DEFAULT_SEED_KEYS))
         if e_cfg_file or e_fp.get("config_hash", "NONE") != "NONE":
             if config_ref == "NONE":
                 return fail(
@@ -2127,6 +2334,9 @@ def cmd_freeze_f(args: argparse.Namespace) -> int:
                     f"`--config-ref` `{config_ref}` non-seed config does not match `FULL_E` `{args.e_accept_id}`."
                 )
             config_sha = sha256_path(project, config_ref)
+            if (config_sha != binding["config_sha256"]
+                    or sha256_path(project, binding["fingerprint"]["config_file"]) != config_sha):
+                return fail("Configuration SHA-256 differs from the actual run, including seeds.")
             if e_cfg_file:
                 cur_e_cfg_hash = hash_config_without_seeds(project, e_cfg_file, e_seed_keys)
                 if cur_e_cfg_hash != e_fp["config_hash"]:
@@ -2135,7 +2345,9 @@ def cmd_freeze_f(args: argparse.Namespace) -> int:
                     )
                 e_cfg_sha = sha256_path(project, e_cfg_file)
         else:
-            config_sha = "NONE" if config_ref == "NONE" else sha256_path(project, config_ref)
+            if config_ref != "NONE":
+                return fail("The actual benchmark run had no configuration file.")
+            config_sha = "NONE"
 
         cand_path = Path(candidate_ref) if Path(candidate_ref).is_absolute() else project / candidate_ref
         candidate_sha = sha256_path(project, candidate_ref) if cand_path.exists() else "NONE"
@@ -2152,6 +2364,7 @@ def cmd_freeze_f(args: argparse.Namespace) -> int:
             "claims": claims,
             "config_ref": config_ref,
             "e_config_file": e_cfg_file,
+            "e_binding": binding,
             "rubrics_ref": rubrics_ref,
             "e_accept_id": args.e_accept_id,
             "benchmark_run_id": run_id,
@@ -2187,6 +2400,7 @@ def cmd_record_f(args: argparse.Namespace) -> int:
         ledger = load_ledger(project)
         task = ledger["dispatches"].get(args.task)
         _check_active_task(task, "gate-f", args.task)
+        check_dependencies(project, ledger, task)
 
         freeze_id = validate_safe_id(args.freeze_id, "freeze-id")
         if freeze_id != task.get("freeze_id"):
@@ -2198,14 +2412,14 @@ def cmd_record_f(args: argparse.Namespace) -> int:
         if violations:
             return fail("Gate F violated guard by mutating protected code/state files:\n  - " + "\n  - ".join(violations))
 
-        fr = ledger["freezes"].get(freeze_id)
-        if not fr:
-            return fail(f"Unknown freeze manifest `{freeze_id}`.")
-
+        fr, _, sp = verified_freeze(project, ledger, freeze_id)
         sealed_abs = ensure_inside_sealed_holdout(project, args.sealed_details_path)
         if not sealed_abs.is_file():
             return fail(f"Sealed item-level holdout file does not exist on disk: {sealed_abs}")
         sealed_rel = sealed_abs.relative_to(project.resolve()).as_posix()
+
+        if sealed_rel == fr["benchmark_artifact"]:
+            return fail("The item-level review must be separate from the sealed run artifact.")
 
         rubrics = load_json_file(Path(args.rubrics_json), schema_name="f-rubrics")
         if not isinstance(rubrics, list) or not rubrics:
@@ -2271,19 +2485,6 @@ def cmd_record_f(args: argparse.Namespace) -> int:
             )
 
         failures: list[str] = []
-        if fr.get("invalidated"):
-            failures.append(f"freeze `{freeze_id}` is invalidated")
-        failures.extend(verify_freeze_integrity(project, fr))
-        e_rec = ledger["e_accepts"].get(fr["e_accept_id"])
-        if not e_rec or e_rec["status"] != "VALID" or e_rec["level"] != "FULL_E":
-            failures.append(f"`FULL_E` `{fr['e_accept_id']}` is not VALID")
-        run_rec = ledger["runs"].get(fr["benchmark_run_id"])
-        if not run_rec or run_rec["status"] != "COMPLETED" or run_rec.get("invalidated") or not run_rec.get("is_holdout"):
-            failures.append(f"Benchmark run `{fr['benchmark_run_id']}` is not COMPLETED, holdout, & valid")
-        sp = ledger["holdout_splits"].get(fr["holdout_split"])
-        if not sp or sp["status"] == "DOWNGRADED_TO_EXPLORE":
-            failures.append(f"holdout split `{fr['holdout_split']}` is downgraded/contaminated")
-
         non_pass_rubrics = [r.get("rubric", f"#{i+1}") for i, r in enumerate(rubrics) if r["grade"] != "PASS"]
         if non_pass_rubrics:
             failures.append(f"non-PASS Rubrics: {', '.join(non_pass_rubrics)}")
@@ -2327,7 +2528,7 @@ def cmd_record_f(args: argparse.Namespace) -> int:
             "timestamp": utc_now(),
         }
         if sp and sp["status"] != "DOWNGRADED_TO_EXPLORE":
-            sp["sealed_path"] = sealed_rel
+            sp["sealed_details_path"] = sealed_rel
             if args.verdict == "REJECT":
                 sp["status"] = "SEALED_REJECTED"
                 sp["last_rejected_freeze"] = freeze_id
@@ -2348,12 +2549,25 @@ def cmd_append_finding(args: argparse.Namespace) -> int:
     with project_lock(project, shared=False):
         ledger = load_ledger(project)
         fid = next_id(ledger, "finding", "F")
-        linked_e = ""
-        if args.linked_run:
-            r = ledger["runs"].get(args.linked_run)
-            if not r:
-                return fail(f"Unknown `--linked-run`: {args.linked_run}")
-            linked_e = r.get("e_accept_id", "")
+        graph = knowledge.Evidence(ledger, project, sha256_file)
+        linked = list(dict.fromkeys(args.linked_run))
+        relations = {k: list(dict.fromkeys(getattr(args, k))) for k in knowledge.RELATIONS if getattr(args, k)}
+        graph.require([key for ids in relations.values() for key in ids])
+        full = args.strength == "broadened_check"
+        graph.verify_runs(linked, partial=args.strength == "clue", full=full)
+        if full:
+            graph.require(relations.get("depends_on", []), full=True)
+        if args.status == "SYNTHESIS_CLUE" and args.strength != "clue":
+            return fail("Synthesis produces clues only.")
+        if args.strength != "clue":
+            if not linked and not relations.get("depends_on"):
+                return fail("Empirical support requires --linked-run or --depends-on.")
+            if any(graph.findings[i]["strength"] == "clue" for i in relations.get("depends_on", [])):
+                return fail("Do not promote a clue without independently verified evidence.")
+        if not all(v.strip() for v in (args.source, args.target, args.expectation, args.observation)):
+            return fail("Source, target, expectation and observation must be nonempty.")
+        evidence_file = knowledge.dev_file(project, args.evidence_path)
+        linked_e = ledger["runs"][linked[0]].get("e_accept_id", "") if len(linked) == 1 else ""
 
         entry = {
             "finding_id": fid,
@@ -2365,27 +2579,49 @@ def cmd_append_finding(args: argparse.Namespace) -> int:
             "strength": args.strength,
             "status": args.status,
             "evidence_path": args.evidence_path.strip(),
-            "linked_run": args.linked_run or "",
+            "topic": args.topic.strip(),
+            "linked_run": linked[0] if len(linked) == 1 else "",
+            "linked_runs": linked,
+            "relations": relations,
+            "evidence_sha256": sha256_file(evidence_file),
             "linked_e_accept": linked_e,
             "invalidated": False,
             "timestamp": utc_now(),
         }
         ledger["findings"].append(entry)
-        append_findings_line(
-            project,
-            ledger,
-            fid,
-            entry["source"],
-            entry["target"],
-            entry["kind"],
-            entry["expectation"],
-            entry["observation"],
-            entry["strength"],
-            entry["status"],
-            entry["evidence_path"],
-        )
+        if args.pin:
+            ledger.setdefault("focus", {})[args.pin] = fid
         save_ledger(project, ledger)
     print(f"Appended finding `{fid}` to findings.md")
+    return 0
+
+
+def cmd_knowledge(args: argparse.Namespace) -> int:
+    project = Path(args.project).resolve()
+    with project_lock(project, shared=args.command != "focus"):
+        ledger = load_ledger(project)
+        graph = knowledge.Evidence(ledger, project, sha256_file)
+        if args.command == "trace":
+            result = graph.trace(args.finding)
+        elif args.command == "focus":
+            focus = ledger.setdefault("focus", {})
+            for role in knowledge.FOCUS:
+                key = getattr(args, role)
+                if key == "-":
+                    focus.pop(role, None)
+                elif key:
+                    graph.require([key])
+                    focus[role] = key
+            save_ledger(project, ledger)
+            result = graph.context()
+        else:
+            if not 1 <= args.limit <= 100:
+                return fail("--limit must be between 1 and 100")
+            result = graph.context(args.topic, limit=args.limit)
+    if args.command == "trace" or args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        print("\n".join(knowledge.describe(result)) or "No matching evidence.")
     return 0
 
 
@@ -2400,21 +2636,7 @@ def cmd_close(args: argparse.Namespace) -> int:
             gv = ledger["gate_f_verdicts"].get(args.gate_f_id)
             if not gv or gv["verdict"] != "ACCEPT" or gv.get("invalidated"):
                 return fail(f"Gate F verdict `{args.gate_f_id}` is missing, not ACCEPT, or invalidated.")
-            fr = ledger["freezes"].get(gv["freeze_id"])
-            if not fr or fr.get("invalidated"):
-                return fail(f"Freeze `{gv['freeze_id']}` is invalidated.")
-            freeze_errs = verify_freeze_integrity(project, fr)
-            if freeze_errs:
-                return fail("Freeze integrity check failed on delivery:\n  - " + "\n  - ".join(freeze_errs))
-            e_rec = ledger["e_accepts"].get(fr["e_accept_id"])
-            if not e_rec or e_rec["status"] != "VALID" or e_rec["level"] != "FULL_E":
-                return fail(f"Underlying `FULL_E` `{fr['e_accept_id']}` is no longer VALID.")
-            run_rec = ledger["runs"].get(fr["benchmark_run_id"])
-            if not run_rec or run_rec["status"] != "COMPLETED" or run_rec.get("invalidated") or not run_rec.get("is_holdout"):
-                return fail(f"Underlying Benchmark run `{fr['benchmark_run_id']}` is not COMPLETED, holdout, & valid.")
-            sp = ledger["holdout_splits"].get(fr["holdout_split"])
-            if not sp or sp["status"] == "DOWNGRADED_TO_EXPLORE":
-                return fail(f"Underlying holdout split `{fr['holdout_split']}` is downgraded/contaminated.")
+            verified_freeze(project, ledger, gv["freeze_id"])
             ledger["program_status"] = "DELIVERED_F_ACCEPTED"
             ledger["delivered_gate_f_id"] = args.gate_f_id
             ledger["close_reason"] = args.reason.strip()
@@ -2460,6 +2682,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--force", action="store_true")
     sp.set_defaults(func=cmd_init)
 
+    for command, func in (("migrate", cmd_migrate), ("rebuild", cmd_rebuild), ("export", cmd_export)):
+        sp = sub.add_parser(command, help=func.__doc__)
+        sp.add_argument("--project", required=True)
+        if command == "export":
+            sp.add_argument("--out", help="New JSON file relative to the project (default: stdout).")
+        sp.set_defaults(func=func)
+
     sp = sub.add_parser("status", help="Show recovery-first status dashboard.")
     sp.add_argument("--project", required=True)
     sp.add_argument("--json", action="store_true")
@@ -2485,6 +2714,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--formal", action="store_true")
     sp.add_argument("--code-paths", nargs="*", default=[])
     sp.add_argument("--config-file", default=None)
+    sp.add_argument("--config-matrix", default="")
     sp.add_argument("--seed-keys", default=None)
     sp.add_argument("--data-ref", default="")
     sp.add_argument("--eval-ref", default="")
@@ -2492,6 +2722,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--holdout-split", default="")
     sp.add_argument("--diff-summary", default="")
     sp.add_argument("--decision-at-stake", default="")
+    sp.add_argument("--source-run", action="append", default=[], help="Required input for re-analysis. Repeat for joint analyses.")
+    sp.add_argument("--cite", action="append", default=[], help="Finding ID used in this decision. Repeatable.")
+    sp.add_argument("--topic", default="", help="Retrieve related evidence for the packet.")
+    sp.add_argument("--theory", default="", help="Gate T target providing rival explanations and controls.")
     sp.add_argument("--plan-only", action="store_true")
     sp.add_argument("--header-only", action="store_true", help="Emit only the 5-line Dispatch block (when SystemPrompt already loads prompts/0X-*.md).")
     sp.add_argument("--out", default="")
@@ -2502,6 +2736,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--task", required=True)
     sp.add_argument("--status", required=True, choices=DISPATCH_STATUSES)
     sp.add_argument("--deliverable", default="")
+    sp.add_argument("--discard-reason", default="", help="Withdraw an unstarted plan with --status COLLECTED.")
     sp.add_argument("--skip-guard-check", action="store_true")
     sp.set_defaults(func=cmd_mark)
 
@@ -2535,6 +2770,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--seed-keys", default=None)
     sp.add_argument("--data-ref", required=True)
     sp.add_argument("--eval-ref", required=True)
+    sp.add_argument("--branch-evidence", default="")
     sp.add_argument("--slice", required=True)
     sp.add_argument("--evidence", required=True)
     sp.add_argument("--blocking-json", default="")
@@ -2564,14 +2800,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--project", required=True)
     sp.add_argument("--task", required=True)
     sp.add_argument("--run-id", required=True)
-    sp.add_argument("--status", required=True, choices=("COMPLETED", "HALTED_BUG", "FAILED"))
+    sp.add_argument("--status", required=True, choices=("COMPLETED", "EARLY_STOPPED", "HALTED_BUG", "FAILED"))
+    sp.add_argument("--stop-reason", default="")
     sp.add_argument("--e-accept-id", default="")
     sp.add_argument("--holdout-split", default="")
     sp.add_argument("--summary", default="")
     sp.add_argument("--artifact", default="")
     sp.add_argument("--sealed-output", default="")
+    sp.add_argument("--manifest", default="")
     sp.add_argument("--bug-note", default="")
     sp.set_defaults(func=cmd_record_run)
+
+    sp = sub.add_parser("compare", help="Compare paired completed development runs.")
+    sp.add_argument("--project", required=True)
+    sp.add_argument("--group", required=True)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_compare)
 
     sp = sub.add_parser("downgrade-holdout", help="Downgrade a contaminated holdout split to exploration data.")
     sp.add_argument("--project", required=True)
@@ -2605,6 +2849,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--reviewer-model", default="")
     sp.set_defaults(func=cmd_record_f)
 
+    for name, help_text in (("recall", "Recall development evidence and counterexamples."),
+                            ("trace", "Trace a finding, source runs and decisions as JSON."),
+                            ("focus", "Pin findings for resume and dispatch. Use - to clear a pin.")):
+        sp = sub.add_parser(name, help=help_text)
+        sp.add_argument("--project", required=True)
+        sp.add_argument("--json", action="store_true")
+        if name == "trace":
+            sp.add_argument("--finding", required=True)
+        elif name == "focus":
+            for role in knowledge.FOCUS:
+                sp.add_argument("--" + role, metavar="FINDING_ID")
+        else:
+            sp.add_argument("--topic", default="")
+            sp.add_argument("--limit", type=int, default=6)
+        sp.set_defaults(func=cmd_knowledge)
+
     sp = sub.add_parser("append-finding", help="Append an immutable finding entry to findings.md.")
     sp.add_argument("--project", required=True)
     sp.add_argument("--source", required=True)
@@ -2615,7 +2875,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--strength", required=True, choices=EVIDENCE_STRENGTHS)
     sp.add_argument("--status", required=True, choices=FINDING_STATUSES)
     sp.add_argument("--evidence-path", required=True)
-    sp.add_argument("--linked-run", default="")
+    sp.add_argument("--linked-run", action="append", default=[], help="Necessary source run. Repeatable.")
+    sp.add_argument("--pin", choices=knowledge.FOCUS)
+    sp.add_argument("--topic", default="")
+    for relation in knowledge.RELATIONS:
+        sp.add_argument("--" + relation.replace("_", "-"), action="append", default=[], metavar="FINDING_ID")
     sp.set_defaults(func=cmd_append_finding)
 
     sp = sub.add_parser("close", help="Close the program as delivered (requires valid Gate F ACCEPT) or early_stop.")
@@ -2633,7 +2897,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except GuardError as exc:
+    except (GuardError, knowledge.EvidenceError, experiments.ExperimentError, storage.StorageError, sqlite3.Error, OSError) as exc:
         return fail(str(exc), code=2)
 
 

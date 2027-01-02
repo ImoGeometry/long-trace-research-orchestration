@@ -1,8 +1,24 @@
 # Long Trace Research Orchestration
 
-A **cross-harness Agent Skill** (`long-trace-research-orchestration`) for hub-and-spoke long-horizon AI/ML research orchestration — **Antigravity-first**, natively compatible with **Codex CLI**, **Claude Code**, **Cursor**, and **OpenCode** — built around **Hard Invariants, Breathable Prose** (*iron rails, open sky*).
+**LTRO 2.0** helps an agent resume a research question across sessions. Center chooses the next experiment, keeps observations separate from explanations and brings conflicting evidence back into view. Eight specialist roles share one Python 3.10+ runtime with SQLite and no third-party dependencies.
 
-Instead of marching down a rigid linear pipeline with subjective 1–10 review scores, a **Center Orchestrator** dynamically steers 8 fresh-context specialist subagents while a zero-dependency Python CLI ([`scripts/ltro.py`](scripts/ltro.py)) mechanically enforces every hard gate, re-review cap, code-mutation guard, post-hoc bug invalidation cascade, SHA-256 freeze lock, and holdout seal on disk.
+[Install the Codex or Claude Code plugin](references/plugins.md) · [Keep using a standalone skill](#quick-install-multi-harness) · [Work with evidence and migrate a v3 ledger](references/evidence.md) · [Run a diagnostic matrix](references/matrix.md)
+
+```bash
+# Codex CLI
+codex plugin marketplace add ImoGeometry/long-trace-research-orchestration
+codex plugin add ltro@ltro-marketplace
+
+# Claude Code
+claude plugin marketplace add ImoGeometry/long-trace-research-orchestration
+claude plugin install ltro@ltro-marketplace
+```
+
+### What survives a failed explanation?
+
+Suppose a gradient mask improves recall, but matching gradient norms fails to reproduce the gain. Keep the observed gain, link the counterexample to the norm hypothesis, then use `recall --topic gradient` to recover both after a restart. `trace --finding F-0003` shows which runs and decisions used that evidence. If a source experiment later proves invalid, dependent analyses leave the active context. Independent observations remain available.
+
+For diagnostics, one engineering review can cover a finite set of verified configurations. `compare --group` computes paired differences and interactions across complete cells. The researcher or Center decides which result warrants a follow-up.
 
 ## Architecture Overview
 
@@ -84,7 +100,7 @@ flowchart LR
         CLI["scripts/ltro.py (File Lock + Gate Guards + SHA-256 Freeze)"]
     end
 
-    Core --> Disk["Project Disk State: STATE.md, findings.md, gates/, sealed-holdout/"]
+    Core --> Disk["SQLite ledger → STATE.md and findings.md, gates/, sealed-holdout/"]
 ```
 
 See [`references/harness-adapters.md`](references/harness-adapters.md) for full harness-specific subagent wiring (Antigravity, Codex CLI, Claude Code, Cursor, OpenCode, and single-agent fallback).
@@ -95,9 +111,11 @@ See [`references/harness-adapters.md`](references/harness-adapters.md) for full 
 - **Gate T (`gate-t`) catches hard flaws and maps blind spots—never polices motivation.** Triggered only for formal theories, core innovations, or new methodologies; rejects strictly on verifiable logical/math breaks, definition–implementation degeneracy, or head-on contradictions; always produces four non-blocking diagnostics (*Blind Areas*, *Innovation Standard*, *Orthogonality to Prior Work*, *Competing Explanations & Simplification/Broadening Controls*).
 - **Gate E (`gate-e`) verifies real code on real fixtures before compute is spent.** Tiered `LIGHT_E` / `FULL_E`, deterministic code + seed-stripped config fingerprinting (same-scope multi-seed reuse), incremental slices, regression-aware 2-round re-review, protected-file mutation guards, and cascading post-hoc bug revocation (`revoke-e`).
 - **Gate F (`gate-f`) is zero compromise.** Immutable SHA-256-locked freeze manifest, independent recomputation of real Benchmark artifacts on disk against pre-registered Rubrics (verifying on-disk artifact existence for `PASS`/`FAIL`), sealed holdout isolation (`sealed-holdout/`), strict **Claim-to-Evidence Type Matching**, and hard biconditional enforcement in `ltro.py record-f`.
-- **Concurrency-safe & schema-guided CLI.** All `ltro.py` commands synchronize on a cross-platform file lock (`.ltro/ledger.lock`) with collision-proof atomic writes, and expose `ltro.py schema <name> [--example]` for every structured JSON input (`t-diagnostics`, `t-blocking`, `e-blocking`, `f-claims`, `f-rubrics`, `f-claims-audit`).
+- **Recoverable project state.** Project operations use a cross-platform lock and SQLite transactions. Markdown views can be rebuilt from committed records. Use `ltro.py schema <name> [--example]` for every structured JSON input (`t-diagnostics`, `t-blocking`, `e-blocking`, `f-claims`, `f-rubrics`, `f-claims-audit`).
 
 ## Quick Install (Multi-Harness)
+
+For Antigravity, Cursor, OpenCode or standalone skill users, run the installer from this checkout. Pick the command for your host. The optional `--force` flag replaces an existing installation.
 
 ```bash
 # Antigravity (workspace or global)
@@ -137,8 +155,11 @@ python3 -m unittest discover -s tests -v
 | [`SKILL.md`](SKILL.md) | Cross-harness Skill entry point (Antigravity-first + Codex/Claude/Cursor/OpenCode mapping, Mermaid loop, guarded Center workflow) |
 | [`references/harness-adapters.md`](references/harness-adapters.md) | Concrete subagent invocation & fresh-context recipes for Antigravity, Codex CLI, Claude Code, Cursor, and OpenCode |
 | [`scripts/ltro.py`](scripts/ltro.py) | Zero-dependency stdlib Python CLI enforcing file-locked state ledger, Task-ID lifecycle, Gate T/E/F hard rails, seed-normalized E fingerprinting, protected-file guards, cascading `revoke-e`, holdout sealing/downgrade, SHA-256 freeze integrity, `schema` introspection, and strict Gate F biconditional |
+| [`scripts/storage.py`](scripts/storage.py) | SQLite transactions, migration, evidence edges and recoverable views |
+| [`scripts/knowledge.py`](scripts/knowledge.py) | Evidence validity, retrieval, dependency tracing and invalidation |
+| [`scripts/experiments.py`](scripts/experiments.py) | Experiment manifests, matched comparisons and interactions |
 | [`scripts/install.py`](scripts/install.py) | Multi-harness installer (`antigravity`, `codex`, `claude`, `cursor`, `opencode`, `all-local`, `custom`) |
-| [`prompts/`](prompts/) | Complete immutable suite of 9 standalone English node prompts (3,534 words total; loaded verbatim by `ltro.py`) |
+| [`prompts/`](prompts/) | Complete immutable suite of 9 standalone English node prompts (3,509 words total; loaded verbatim by `ltro.py`) |
 | [`resources/`](resources/) | Workspace templates (`RESEARCH_BRIEF`, `STATE`, `findings`) |
 | [`tests/test_ltro.py`](tests/test_ltro.py) | End-to-end, concurrency, freeze-integrity, and multi-harness installer test suite |
 | [`outputs/科研编排方案.md`](outputs/科研编排方案.md) | Master orchestration specification (Chinese) |
@@ -149,14 +170,14 @@ python3 -m unittest discover -s tests -v
 
 | Prompt | Node / Role | Sandbox / Guard | Words / Budget |
 |---|---|---|---:|
-| [`00-center.md`](prompts/00-center.md) | **Center Orchestrator** (primary agent) | Sole `STATE.md`/`findings.md` owner | 576 / 580 |
-| [`01-explore.md`](prompts/01-explore.md) | `explore` — Literature, ideas, probes, formal proposals | Read-only | 375 / 400 |
+| [`00-center.md`](prompts/00-center.md) | **Center Orchestrator** (primary agent) | Sole `STATE.md`/`findings.md` owner | 578 / 580 |
+| [`01-explore.md`](prompts/01-explore.md) | `explore` — Literature, ideas, probes, formal proposals | Read-only | 387 / 400 |
 | [`02-gate-t-theory-review.md`](prompts/02-gate-t-theory-review.md) | `gate-t` — Hard-flaw gate + 4 mandatory diagnostics | Read-only | 444 / 450 |
-| [`03-eng-implement.md`](prompts/03-eng-implement.md) | `eng-implement` — Minimal runnable path & fixtures | Workspace write (state guarded) | 320 / 350 |
-| [`04-gate-e-verify.md`](prompts/04-gate-e-verify.md) | `gate-e` — Hands-on `LIGHT_E`/`FULL_E` verification | Fixture exec (code & state guarded) | 426 / 450 |
-| [`05-experiment.md`](prompts/05-experiment.md) | `experiment` — Approved runs, holdout sealing, analysis | Job exec (code & state guarded) | 336 / 340 |
-| [`06-rebuttal.md`](prompts/06-rebuttal.md) | `rebuttal` — 3-layer attribution autopsy | Read-only | 337 / 350 |
-| [`07-synthesis.md`](prompts/07-synthesis.md) | `synthesis` — Gate-free lateral synthesis (`≤ 300 w` memo) | Read-only | 252 / 280 |
+| [`03-eng-implement.md`](prompts/03-eng-implement.md) | `eng-implement` — Minimal runnable path & fixtures | Workspace write (state guarded) | 330 / 350 |
+| [`04-gate-e-verify.md`](prompts/04-gate-e-verify.md) | `gate-e` — Hands-on `LIGHT_E`/`FULL_E` verification | Fixture exec (code & state guarded) | 438 / 450 |
+| [`05-experiment.md`](prompts/05-experiment.md) | `experiment` — Approved runs, holdout sealing, analysis | Job exec (code & state guarded) | 259 / 340 |
+| [`06-rebuttal.md`](prompts/06-rebuttal.md) | `rebuttal` — 3-layer attribution autopsy | Read-only | 342 / 350 |
+| [`07-synthesis.md`](prompts/07-synthesis.md) | `synthesis` — Gate-free lateral synthesis (`≤ 300 w` memo) | Read-only | 263 / 280 |
 | [`08-gate-f-final-review.md`](prompts/08-gate-f-final-review.md) | `gate-f` — Adversarial disk recomputation & Rubrics | Disk audit (manifest/code/state guarded) | 468 / 500 |
 
 ## Shared Dispatch Header

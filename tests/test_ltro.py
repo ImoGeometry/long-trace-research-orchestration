@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import json
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -14,6 +16,13 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LTRO = REPO_ROOT / "scripts" / "ltro.py"
 INSTALLER = REPO_ROOT / "scripts" / "install.py"
+
+
+def read_ledger(project: Path) -> dict:
+    result = run_cli(LTRO, "export", "--project", str(project))
+    if result.returncode:
+        raise AssertionError(result.stderr)
+    return json.loads(result.stdout)
 
 
 def run_cli(script: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -429,6 +438,7 @@ class TestLtroEndToEnd(unittest.TestCase):
             str(self.yaml_s1),
             "--question-scope",
             "Verify LIGHT_E on probe fixtures",
+            "--data-ref", "dev-v1", "--eval-ref", "eval-v1",
         )
         self.assertEqual(dp.returncode, 0, dp.stderr)
         te = self._extract_task_id(dp.stdout)
@@ -593,7 +603,7 @@ class TestLtroEndToEnd(unittest.TestCase):
             "runs/repro.json",
         )
         self.assertEqual(rev1.returncode, 0, rev1.stderr)
-        ledger = json.loads((self.proj / ".ltro" / "ledger.json").read_text(encoding="utf-8"))
+        ledger = read_ledger(self.proj)
         self.assertEqual(ledger["gate_e_threads"]["impl-v1"]["status"], "REVOKED")
         rev2 = run_cli(
             LTRO,
@@ -633,6 +643,7 @@ class TestLtroEndToEnd(unittest.TestCase):
                 str(self.cfg_seed1),
                 "--question-scope",
                 f"FULL_E for {data_ref}",
+                "--data-ref", data_ref, "--eval-ref", "official-eval-v1",
             )
             self.assertEqual(d.returncode, 0, d.stderr)
             tid = self._extract_task_id(d.stdout)
@@ -693,6 +704,7 @@ class TestLtroEndToEnd(unittest.TestCase):
         )
         self.assertEqual(ddev.returncode, 0, ddev.stderr)
         tdev = self._extract_task_id(ddev.stdout)
+        write_json(self.proj / "runs/dev1.json", {"delta": 6})
         self.assertEqual(
             run_cli(
                 LTRO,
@@ -1390,6 +1402,7 @@ class TestLtroEndToEnd(unittest.TestCase):
             str(self.cfg_seed1),
             "--question-scope",
             "FULL_E before freeze",
+            "--data-ref", "confirm-1", "--eval-ref", "official-eval-v1",
         )
         te = self._extract_task_id(de.stdout)
         self.assertEqual(
@@ -1854,11 +1867,14 @@ class TestLtroEndToEnd(unittest.TestCase):
         self.assertEqual(ok_rf.returncode, 0, ok_rf.stderr)
 
         # Regression 3: fail-closed when required freeze hash field is cleared in ledger
-        lp = self.proj / ".ltro" / "ledger.json"
-        orig_ledger = lp.read_text(encoding="utf-8")
-        tampered_ledger = json.loads(orig_ledger)
-        tampered_ledger["freezes"]["FRZ-SHA-2"]["frozen_hashes"]["code_files_sha256"] = {}
-        lp.write_text(json.dumps(tampered_ledger), encoding="utf-8")
+        def put_freeze(record: dict) -> None:
+            with closing(sqlite3.connect(self.proj / ".ltro" / "ledger.sqlite3")) as db, db:
+                db.execute("UPDATE freezes SET payload=? WHERE id='FRZ-SHA-2'", (json.dumps(record),))
+
+        original = read_ledger(self.proj)["freezes"]["FRZ-SHA-2"]
+        tampered = json.loads(json.dumps(original))
+        tampered["frozen_hashes"]["code_files_sha256"] = {}
+        put_freeze(tampered)
         fail_closed = run_cli(
             LTRO,
             "close",
@@ -1873,7 +1889,7 @@ class TestLtroEndToEnd(unittest.TestCase):
         )
         self.assertNotEqual(fail_closed.returncode, 0)
         self.assertIn("code_files_sha256", fail_closed.stderr)
-        lp.write_text(orig_ledger, encoding="utf-8")
+        put_freeze(original)
 
         write_json(sealed_raw, {"recall": 0.10})
         bad_close = run_cli(
@@ -1912,7 +1928,7 @@ class TestLtroEndToEnd(unittest.TestCase):
                 "--status",
                 "SYNTHESIS_CLUE",
                 "--evidence-path",
-                f"runs/r{i}.json",
+                "method.py",
             )
 
         def do_dispatch(i: int) -> subprocess.CompletedProcess[str]:
@@ -1939,7 +1955,7 @@ class TestLtroEndToEnd(unittest.TestCase):
         for r in f_results + d_results:
             self.assertEqual(r.returncode, 0, r.stderr)
 
-        ledger = json.loads((self.proj / ".ltro" / "ledger.json").read_text(encoding="utf-8"))
+        ledger = read_ledger(self.proj)
         finding_ids = [f["finding_id"] for f in ledger["findings"]]
         task_ids = sorted(ledger["dispatches"].keys())
         self.assertEqual(len(finding_ids), 8)
