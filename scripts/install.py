@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install the long-trace-research-orchestration skill into Antigravity, Codex, or a custom path."""
+"""Install the long-trace-research-orchestration skill into Antigravity, Codex, Claude Code, Cursor, OpenCode, or custom paths."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ REQUIRED_FILES = [
     "SKILL.md",
     "LICENSE",
     "scripts/ltro.py",
+    "references/harness-adapters.md",
     "prompts/00-center.md",
     "prompts/01-explore.md",
     "prompts/02-gate-t-theory-review.md",
@@ -35,19 +36,72 @@ COPY_ITEMS = [
     "prompts",
     "scripts",
     "resources",
+    "references",
     "outputs",
 ]
+TARGETS = (
+    "antigravity-workspace",
+    "antigravity-global",
+    "codex",
+    "codex-workspace",
+    "claude",
+    "claude-workspace",
+    "cursor",
+    "opencode",
+    "all-local",
+    "custom",
+)
 
 
 def default_dest(target: str, workspace: Path | None) -> Path:
-    if target == "antigravity-workspace":
-        base = workspace or Path.cwd()
-        return base / ".agents" / "skills" / SKILL_NAME
-    if target == "antigravity-global":
-        return Path.home() / ".gemini" / "config" / "skills" / SKILL_NAME
-    if target == "codex":
-        return Path.home() / ".codex" / "skills" / SKILL_NAME
-    raise ValueError(f"Unsupported target: {target}")
+    ws = workspace or Path.cwd()
+    home = Path.home()
+    mapping = {
+        "antigravity-workspace": ws / ".agents" / "skills" / SKILL_NAME,
+        "antigravity-global": home / ".gemini" / "config" / "skills" / SKILL_NAME,
+        "codex": home / ".codex" / "skills" / SKILL_NAME,
+        "codex-workspace": ws / ".codex" / "skills" / SKILL_NAME,
+        "claude": home / ".claude" / "skills" / SKILL_NAME,
+        "claude-workspace": ws / ".claude" / "skills" / SKILL_NAME,
+        "cursor": ws / ".cursor" / "skills" / SKILL_NAME,
+        "opencode": home / ".config" / "opencode" / "skills" / SKILL_NAME,
+    }
+    if target not in mapping:
+        raise ValueError(f"Unsupported target: {target}")
+    return mapping[target]
+
+
+def detect_local_destinations(workspace: Path | None) -> list[Path]:
+    """Return existing harness skill roots under workspace (or home when workspace omitted) for `all-local` installs."""
+    if workspace is not None:
+        base = workspace.resolve()
+        candidates = [
+            base / ".agents" / "skills",
+            base / ".codex" / "skills",
+            base / ".claude" / "skills",
+            base / ".cursor" / "skills",
+            base / ".config" / "opencode" / "skills",
+        ]
+    else:
+        home = Path.home().resolve()
+        candidates = [
+            home / ".agents" / "skills",
+            home / ".gemini" / "config" / "skills",
+            home / ".codex" / "skills",
+            home / ".claude" / "skills",
+            home / ".cursor" / "skills",
+            home / ".config" / "opencode" / "skills",
+        ]
+    dests: list[Path] = []
+    seen: set[Path] = set()
+    for root in candidates:
+        res = root.resolve()
+        if res.is_dir():
+            dest = (res / SKILL_NAME).resolve()
+            if dest not in seen and dest != REPO_ROOT:
+                seen.add(dest)
+                dests.append(dest)
+    return dests
 
 
 def verify_source() -> None:
@@ -77,14 +131,15 @@ def install(dest: Path, mode: str, force: bool) -> None:
         else:
             shutil.rmtree(dest)
 
-    if mode == "symlink":
+    actual_mode = mode
+    if actual_mode == "symlink":
         try:
             os.symlink(REPO_ROOT, dest, target_is_directory=True)
         except OSError as exc:
             print(f"[warn] Symlink failed ({exc}); falling back to copy mode.", file=sys.stderr)
-            mode = "copy"
+            actual_mode = "copy"
 
-    if mode == "copy":
+    if actual_mode == "copy":
         dest.mkdir(parents=True, exist_ok=True)
         for item in COPY_ITEMS:
             src = REPO_ROOT / item
@@ -95,18 +150,18 @@ def install(dest: Path, mode: str, force: bool) -> None:
                 shutil.copy2(src, dst)
 
     verify_dest(dest)
-    print(f"Installed '{SKILL_NAME}' ({mode}) -> {dest}")
+    print(f"Installed '{SKILL_NAME}' ({actual_mode}) -> {dest}")
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=f"Install {SKILL_NAME} skill.")
+    parser = argparse.ArgumentParser(description=f"Install {SKILL_NAME} skill across agent harnesses.")
     parser.add_argument(
         "--target",
-        choices=["antigravity-workspace", "antigravity-global", "codex", "custom"],
+        choices=TARGETS,
         default="antigravity-workspace",
         help="Install target preset (default: antigravity-workspace).",
     )
-    parser.add_argument("--workspace", type=Path, help="Workspace root for antigravity-workspace.")
+    parser.add_argument("--workspace", type=Path, help="Workspace or home root for workspace/all-local targets.")
     parser.add_argument("--dest", type=Path, help="Explicit destination path (required when --target custom).")
     parser.add_argument("--mode", choices=["symlink", "copy"], default="copy", help="Install mode (default: copy).")
     parser.add_argument("--force", action="store_true", help="Overwrite existing installation.")
@@ -115,11 +170,19 @@ def main() -> int:
     if args.target == "custom":
         if not args.dest:
             parser.error("--dest is required when --target custom")
-        dest = args.dest
-    else:
-        dest = default_dest(args.target, args.workspace)
+        install(args.dest, args.mode, args.force)
+        return 0
 
-    install(dest, args.mode, args.force)
+    if args.target == "all-local":
+        dests = detect_local_destinations(args.workspace)
+        if not dests:
+            print("[warn] No existing harness skill directories detected; pass a specific --target.", file=sys.stderr)
+            return 1
+        for d in dests:
+            install(d, args.mode, args.force)
+        return 0
+
+    install(default_dest(args.target, args.workspace), args.mode, args.force)
     return 0
 
 

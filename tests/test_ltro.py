@@ -1153,6 +1153,23 @@ class TestLtroEndToEnd(unittest.TestCase):
         )
         self.assertTrue((REPO_ROOT / "LICENSE").is_file())
         self.assertTrue((installed_dir / "LICENSE").is_file())
+        self.assertTrue((installed_dir / "references" / "harness-adapters.md").is_file())
+
+        # Verify multi-harness presets (codex-workspace, claude-workspace, cursor, all-local)
+        for target, subdir in (
+            ("codex-workspace", ".codex"),
+            ("claude-workspace", ".claude"),
+            ("cursor", ".cursor"),
+        ):
+            r_inst = run_cli(INSTALLER, "--target", target, "--workspace", str(ws), "--mode", "copy", "--force")
+            self.assertEqual(r_inst.returncode, 0, r_inst.stderr)
+            td = ws / subdir / "skills" / "long-trace-research-orchestration"
+            self.assertTrue((td / "SKILL.md").is_file())
+            self.assertTrue((td / "references" / "harness-adapters.md").is_file())
+
+        r_all = run_cli(INSTALLER, "--target", "all-local", "--workspace", str(ws), "--mode", "copy", "--force")
+        self.assertEqual(r_all.returncode, 0, r_all.stderr)
+        self.assertEqual(r_all.stdout.count("Installed 'long-trace-research-orchestration'"), 4)
 
     def test_schema_subcommand_and_downgrade_t_preconditions(self) -> None:
         # Schema list, all, individual schemas & examples
